@@ -157,6 +157,10 @@ Agreement between the sampled masks describes the sampled points only.
 The sweep reports large-step discrepancies without applying the smoke-test
 tolerances to points that can cross a discrete boundary.
 
+## Stage 2 Gaussian baseline equivalence
+
+See [the source audit and isolated V100 instructions](gaussian_equivalence.md).
+
 Training writes `kernel_beta` into the normal `cfg_args`. `render.py` restores
 that saved value by default, accepts an explicit `--kernel_beta` override, and
 falls back to beta 2 for pre-intervention checkpoints whose config lacks it.
