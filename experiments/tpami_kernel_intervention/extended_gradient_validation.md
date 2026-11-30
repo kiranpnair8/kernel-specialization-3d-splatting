@@ -67,6 +67,9 @@ sum, rather than individual screen-space gradients under independent motion.
 
 ## Findings from source inspection
 
+See [Stage 3B](stage3b_gradient_root_causes.md) for the confirmed derivations,
+the subsequent shared backward corrections, and the targeted rerun.
+
 Two inherited chain-rule concerns are deliberately visible in this suite.
 The antialiasing backward in `computeCov2DCUDA` appears to evaluate the
 determinant-ratio derivative with covariance diagonal entries that already

@@ -14,6 +14,7 @@ from gaussian_equivalence import digest, git, make_fixtures, REPO
 
 ATOL, RTOL = 3e-4, 1e-2
 SCREEN_STEP = 1e-5
+CENTER_SCREEN_STEP = 1e-4
 STEPS = {"colors_precomp": 5e-4, "shs": 5e-4}
 DEFAULT_STEP = 5e-5
 TILE_SIZE = 16
@@ -69,8 +70,7 @@ def project(means, projection):
 
 def tile_masks(inputs, settings, radii):
     width, height = settings["image_width"], settings["image_height"]
-    centers = ((project(inputs["means3D"], settings["projmatrix"]) + 1)
-               * torch.tensor([width, height], device=radii.device) - 1) * 0.5
+    centers = pixel_centers(inputs, settings)
     mask = torch.zeros((len(radii), height, width), dtype=torch.bool)
     for index, ((x, y), radius) in enumerate(zip(centers.tolist(), radii.tolist())):
         if radius <= 0:
@@ -81,6 +81,15 @@ def tile_masks(inputs, settings, radii):
         y1 = min(height, int((y + radius + TILE_SIZE - 1) / TILE_SIZE) * TILE_SIZE)
         mask[index, y0:y1, x0:x1] = True
     return mask
+
+
+def pixel_centers(inputs, settings):
+    means = inputs["means3D"]
+    homogeneous = torch.cat((means, torch.ones_like(means[:, :1])), dim=1) @ settings["projmatrix"]
+    ndc = homogeneous[:, :2] * (1.0 / (homogeneous[:, 3:] + 1e-7))
+    size = ndc.new_tensor([settings["image_width"], settings["image_height"]])
+    # ndc2Pix uses double constants and rounds the final pixel coordinate to float32.
+    return (((ndc.double() + 1) * size - 1) * 0.5).to(ndc.dtype)
 
 
 def boundary_delta(center, endpoint):
@@ -152,7 +161,7 @@ def probes(case_name, inputs):
                 yield name, (primitive, *index), STEPS.get(name, DEFAULT_STEP)
     if case_name != "nonunit_scale_modifier":
         for axis in (0, 1):
-            yield "screen_ndc", (axis,), SCREEN_STEP
+            yield "screen_ndc", (axis,), CENTER_SCREEN_STEP if case_name == "center" else SCREEN_STEP
 
 
 def perturb(settings, inputs, name, index, distance):
@@ -164,7 +173,8 @@ def perturb(settings, inputs, name, index, distance):
     return settings, dict(inputs, **{name: value}), (value[index] - inputs[name][index]).item()
 
 
-def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_difference, device="cuda"):
+def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_difference, device="cuda",
+                 selected_probes=None, diagnostic_steps=None, reference=None):
     settings = {key: val.to(device) if torch.is_tensor(val) else val for key, val in fixture["settings"].items()}
     settings["kernel_beta"] = beta
     inputs = {name: value.to(device).detach().requires_grad_() for name, value in fixture["inputs"].items()}
@@ -181,6 +191,7 @@ def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_differ
     detached = {key: value.detach() for key, value in inputs.items()}
     center = (rgb.detach(), radii, depth.detach())
     state = boundary_state(rasterize, settings, detached, center, sh_colors)
+    reference_gradients = reference(settings, detached, state, weights, sh_colors) if reference else None
     behind = (detached["means3D"] @ settings["viewmatrix"][:3, 2] + settings["viewmatrix"][3, 2]) <= 0.2
     invariants = {
         "finite": all(bool(torch.isfinite(x).all()) for x in (
@@ -194,10 +205,13 @@ def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_differ
         "screen_z_zero": all(bool((grad["means2D"][:, 2] == 0).all()) for grad in gradients.values()),
     }
     rows = []
-    for name, index, step in probes(case_name, detached):
+    for name, index, step in (probes(case_name, detached) if selected_probes is None else selected_probes):
         sweep_probe = (case_name in ("near_center", "center") and name == "screen_ndc"
                        or case_name == "near_cutoff" and name == "opacities")
-        sweep = (step, step / 5, step * 10) if sweep_probe else (step,)
+        sweep = ((step, SCREEN_STEP, 5e-5) if case_name == "center" else
+                 (step, step / 5, step * 10)) if sweep_probe else (step,)
+        if diagnostic_steps is not None:
+            sweep = diagnostic_steps
         for test_step in sweep:
             with torch.no_grad():
                 settings_plus, inputs_plus, actual_plus = perturb(settings, detached, name, index, test_step)
@@ -206,6 +220,17 @@ def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_differ
                 minus = rasterize(settings_minus, inputs_minus)
                 plus_boundary = boundary_delta(state, boundary_state(rasterize, settings_plus, inputs_plus, plus, sh_colors))
                 minus_boundary = boundary_delta(state, boundary_state(rasterize, settings_minus, inputs_minus, minus, sh_colors))
+                screen_offsets = None
+                if name == "screen_ndc":
+                    axis = index[0]
+                    width = settings["image_width"] if axis == 0 else settings["image_height"]
+                    base_pixels = pixel_centers(detached, settings)[:, axis]
+                    screen_offsets = [
+                        ((pixel_centers(detached, endpoint)[:, axis].double() - base_pixels) * (2 / width)).tolist()
+                        for endpoint in (settings_minus, settings_plus)
+                    ]
+                    if len(base_pixels) == 1:
+                        actual_minus, actual_plus = screen_offsets[0][0], screen_offsets[1][0]
             crossed = any(plus_boundary.values()) or any(minus_boundary.values())
             # The exact beta-1 center is a cusp even if pixel membership stays
             # fixed. The center-only objective isolates the symmetric subgradient.
@@ -213,13 +238,18 @@ def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_differ
             for objective, channel in (("rgb", 0), ("depth", 2)):
                 grad = gradients[objective]
                 analytical = (grad["means2D"][:, index[0]].sum() if name == "screen_ndc" else grad[name][index]).item()
-                numerical = (weighted_difference(plus[channel], minus[channel], weights[objective])
-                             / (actual_plus - actual_minus)).item()
+                plus_delta = weighted_difference(plus[channel], center[channel], weights[objective]).item()
+                minus_delta = weighted_difference(minus[channel], center[channel], weights[objective]).item()
+                forward_slope = plus_delta / actual_plus if actual_plus else math.nan
+                backward_slope = minus_delta / actual_minus if actual_minus else math.nan
+                separation = actual_plus - actual_minus
+                numerical = (weighted_difference(plus[channel], minus[channel], weights[objective]).item()
+                             / separation) if separation else math.nan
+                if cusp:
+                    # Compare the mean of directional slopes at equal physical
+                    # distance in the limit, even if the stored endpoints round asymmetrically.
+                    numerical = 0.5 * (forward_slope + backward_slope)
                 metrics = comparison(analytical, numerical)
-                forward_slope = (weighted_difference(plus[channel], center[channel], weights[objective])
-                                 / actual_plus).item()
-                backward_slope = (weighted_difference(minus[channel], center[channel], weights[objective])
-                                  / actual_minus).item()
                 if not all(math.isfinite(v) for v in (analytical, numerical, forward_slope, backward_slope)):
                     status = "nonfinite"
                 elif crossed:
@@ -233,9 +263,14 @@ def measure_case(rasterize, sh_colors, case_name, fixture, beta, weighted_differ
                                  active_at_center=bool(state["active"].any() if name == "screen_ndc"
                                                        else state["active"][index[0]].any()),
                                  actual_plus=actual_plus, actual_minus=actual_minus,
+                                 screen_ndc_offsets=screen_offsets,
                                  analytical=finite_number(analytical), numerical=finite_number(numerical),
                                  left_slope=finite_number(backward_slope), right_slope=finite_number(forward_slope),
                                  minus_boundary=minus_boundary, plus_boundary=plus_boundary, status=status, **metrics))
+                if reference_gradients is not None:
+                    ref = reference_gradients[objective]
+                    value = (ref["means2D"][:, index[0]].sum() if name == "screen_ndc" else ref[name][index]).item()
+                    rows[-1].update(reference=finite_number(value), reference_comparison=comparison(value, analytical))
     if case_name == "near_cutoff":
         invariants["cutoff_crossing_detected"] = any(
             row["parameter"] == "opacities" and row["primary"] and row["status"] == "boundary"
