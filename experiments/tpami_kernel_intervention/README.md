@@ -121,6 +121,42 @@ repeats depth-only backward passes 10 times for every beta with both contiguous
 and expanded zero-stride upstream gradients, compares both layouts, and checks
 depth and RGB opacity/covariance gradients against finite differences.
 
+### Finite differences and rasterization boundaries
+
+A Tesla V100 run after commit `4fe8360` reported repeatable RGB and inverse-depth
+gradients across 10 repetitions for beta 1, 2, and 4, with agreement between
+contiguous and expanded zero-stride upstream gradients. At a step of `5e-5`,
+all 12 RGB/depth opacity and covariance comparisons had relative errors below
+0.013%. Larger steps produced substantial discrepancies even for beta 2,
+consistent with crossing discrete rasterization boundaries.
+
+Both GPU suites default to a central step of `5e-5` for this fixture and keep
+their existing tolerances. They convert the rendered endpoints to float64,
+subtract per pixel, then apply the upstream weights and reduce in float64.
+This avoids subtracting two separately rounded scalar losses. Rasterizer
+inputs and outputs remain float32.
+
+Run the separate step-size diagnostic on the same GPU and environment:
+
+```bash
+python experiments/tpami_kernel_intervention/tests/gpu_finite_difference_diagnostic.py
+```
+
+It emits one CSV row per beta, perturbed parameter, and step
+(`1e-2, 1e-3, 5e-4, 1e-4, 5e-5, 1e-5`). Each row reports separate RGB and
+depth errors and compares the unperturbed render with both endpoints.
+Giving each splat its own color channel exposes its actual contribution
+mask through the existing compositor. The diagnostic compares each mask
+with tile coverage reconstructed from the fixture's fixed projected
+centers and returned radii. A contribution change within shared tiles
+indicates an alpha-cutoff crossing in this fixture, where opacity
+saturation and early transmittance termination are inactive. It separately
+reports tile-coverage changes and any active contributions gained or lost
+at those tiles. Identical radii alone say nothing about alpha-cutoff changes.
+Agreement between the sampled masks describes the sampled points only.
+The sweep reports large-step discrepancies without applying the smoke-test
+tolerances to points that can cross a discrete boundary.
+
 Training writes `kernel_beta` into the normal `cfg_args`. `render.py` restores
 that saved value by default, accepts an explicit `--kernel_beta` override, and
 falls back to beta 2 for pre-intervention checkpoints whose config lacks it.
@@ -141,11 +177,10 @@ Use beta `1`, `2`, or `4`. Full training sweeps are intentionally out of scope.
 
 ## Validation status and limitations
 
-- CPU reference/source tests: **12/12 passed** on 2026-11-20.
+- CPU reference/source tests: **13/13 passed** on 2026-11-30.
 - Python byte-compilation and `git diff --check`: **passed**.
-- CUDA extension build and GPU smoke: **not run in the local Codex environment**;
-  PyTorch and `nvcc` are unavailable there. Do not report GPU validation until
-  the V100 commands above pass.
+- The revised CUDA tests and step-size diagnostic are pending a V100 run.
+  The local Codex environment has CPU-only PyTorch and lacks `nvcc`.
 - No dataset training or rendering experiment was launched.
 - The beta-1 derivative floor is a documented numerical convention and should
   be held fixed across all beta-1 runs.

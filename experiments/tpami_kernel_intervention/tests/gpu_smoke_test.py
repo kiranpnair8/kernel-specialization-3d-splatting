@@ -14,6 +14,9 @@ import torch
 
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
+FINITE_DIFFERENCE_STEP = 5e-5
+PARAMETER_CENTERS = {"opacity_value": 0.45, "covariance_xx": 0.035}
+
 
 def settings(beta: int) -> GaussianRasterizationSettings:
     identity = torch.eye(4, dtype=torch.float32, device="cuda")
@@ -59,9 +62,12 @@ def inputs(opacity_value: float = 0.45, covariance_xx: float = 0.035) -> dict[st
     }
 
 
-def scalar_loss(image: torch.Tensor, invdepth: torch.Tensor) -> torch.Tensor:
-    weights = torch.linspace(0.2, 1.0, image.numel(), device="cuda").reshape_as(image)
-    return (image * weights).sum() + 0.01 * invdepth.sum()
+def rgb_weights(image: torch.Tensor) -> torch.Tensor:
+    return torch.linspace(0.2, 1.0, image.numel(), device=image.device).reshape_as(image)
+
+
+def weighted_difference(plus: torch.Tensor, minus: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    return ((plus.double() - minus.double()) * weights.double()).sum()
 
 
 def render(
@@ -69,8 +75,14 @@ def render(
     opacity_value: float = 0.45,
     covariance_xx: float = 0.035,
     backward: bool = False,
+    *,
+    label_primitives: bool = False,
 ):
     tensors = inputs(opacity_value, covariance_xx)
+    if label_primitives:
+        # Give each splat its own channel against black. Positive pixels in
+        # that channel expose its contribution through the actual compositor.
+        tensors["colors_precomp"] = torch.eye(3, device="cuda", dtype=torch.float32)[:2]
     image, radii, invdepth = GaussianRasterizer(settings(beta))(
         shs=None,
         scales=None,
@@ -78,13 +90,31 @@ def render(
         **tensors,
     )
     if backward:
-        scalar_loss(image, invdepth).backward()
+        ((image * rgb_weights(image)).sum() + 0.01 * invdepth.sum()).backward()
     return image, radii, invdepth, tensors
+
+
+@torch.no_grad()
+def perturbed_renders(beta: int, parameter: str, step: float, *, label_primitives: bool = False):
+    center = PARAMETER_CENTERS[parameter]
+    return tuple(
+        render(beta, label_primitives=label_primitives, **{parameter: center + sign * step})
+        for sign in (1, -1)
+    )
+
+
+def combined_finite_difference(beta: int, parameter: str, step: float) -> float:
+    (plus_image, _, plus_depth, _), (minus_image, _, minus_depth, _) = perturbed_renders(
+        beta, parameter, step
+    )
+    rgb_delta = weighted_difference(plus_image, minus_image, rgb_weights(plus_image))
+    depth_delta = weighted_difference(plus_depth, minus_depth, plus_depth.new_tensor(0.01))
+    return ((rgb_delta + depth_delta) / (2 * step)).item()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--finite-difference-step", type=float, default=1.0e-3)
+    parser.add_argument("--finite-difference-step", type=float, default=FINITE_DIFFERENCE_STEP)
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -113,26 +143,15 @@ def main() -> int:
     for beta in (1, 2, 4):
         center = render(beta, backward=True)
         analytical_opacity = center[3]["opacities"].grad[0, 0].item()
-        plus_image, _, plus_depth, _ = render(beta, opacity_value=0.45 + step)
-        minus_image, _, minus_depth, _ = render(beta, opacity_value=0.45 - step)
-        numerical_opacity = (
-            (scalar_loss(plus_image, plus_depth) - scalar_loss(minus_image, minus_depth))
-            / (2.0 * step)
-        ).item()
+        numerical_opacity = combined_finite_difference(beta, "opacity_value", step)
         if not math.isclose(analytical_opacity, numerical_opacity, rel_tol=5.0e-3, abs_tol=5.0e-3):
             raise AssertionError(
                 f"beta={beta} opacity gradient mismatch: "
                 f"analytical={analytical_opacity}, numerical={numerical_opacity}"
             )
 
-        covariance_step = 1.0e-4
         analytical_covariance = center[3]["cov3D_precomp"].grad[0, 0].item()
-        plus_image, _, plus_depth, _ = render(beta, covariance_xx=0.035 + covariance_step)
-        minus_image, _, minus_depth, _ = render(beta, covariance_xx=0.035 - covariance_step)
-        numerical_covariance = (
-            (scalar_loss(plus_image, plus_depth) - scalar_loss(minus_image, minus_depth))
-            / (2.0 * covariance_step)
-        ).item()
+        numerical_covariance = combined_finite_difference(beta, "covariance_xx", step)
         if not math.isclose(analytical_covariance, numerical_covariance, rel_tol=2.0e-2, abs_tol=2.0e-2):
             raise AssertionError(
                 f"beta={beta} covariance gradient mismatch: "

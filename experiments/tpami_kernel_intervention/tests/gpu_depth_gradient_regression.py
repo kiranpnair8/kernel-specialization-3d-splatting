@@ -8,7 +8,7 @@ import math
 
 import torch
 
-from gpu_smoke_test import render
+from gpu_smoke_test import FINITE_DIFFERENCE_STEP, perturbed_renders, render, weighted_difference
 
 
 def depth_upstream(depth: torch.Tensor, layout: str) -> torch.Tensor:
@@ -58,20 +58,15 @@ def analytical_rgb_gradients(beta: int, layout: str) -> tuple[float, float]:
     )
 
 
-@torch.no_grad()
-def depth_objective(beta: int, opacity: float = 0.45, covariance_xx: float = 0.035) -> float:
-    _, _, depth, _ = render(beta, opacity_value=opacity, covariance_xx=covariance_xx)
-    return (depth * 0.01).sum().item()
-
-
-@torch.no_grad()
-def rgb_objective(beta: int, opacity: float = 0.45, covariance_xx: float = 0.035) -> float:
-    image, _, _, _ = render(beta, opacity_value=opacity, covariance_xx=covariance_xx)
-    return (image * rgb_upstream(image, "expanded")).sum().item()
-
-
-def finite_difference(function, center: float, step: float) -> float:
-    return (function(center + step) - function(center - step)) / (2.0 * step)
+def numerical_gradients(
+    beta: int, parameter: str, step: float = FINITE_DIFFERENCE_STEP
+) -> tuple[float, float]:
+    (plus_image, _, plus_depth, _), (minus_image, _, minus_depth, _) = perturbed_renders(
+        beta, parameter, step
+    )
+    depth_delta = weighted_difference(plus_depth, minus_depth, depth_upstream(plus_depth, "expanded"))
+    rgb_delta = weighted_difference(plus_image, minus_image, rgb_upstream(plus_image, "expanded"))
+    return (depth_delta / (2 * step)).item(), (rgb_delta / (2 * step)).item()
 
 
 def assert_close(label: str, analytical: float, numerical: float, rtol: float, atol: float) -> None:
@@ -108,12 +103,8 @@ def main() -> int:
             )
 
         analytical_opacity, analytical_covariance = repeated["expanded"][0]
-        numerical_opacity = finite_difference(
-            lambda value: depth_objective(beta, opacity=value), 0.45, 1.0e-3
-        )
-        numerical_covariance = finite_difference(
-            lambda value: depth_objective(beta, covariance_xx=value), 0.035, 1.0e-4
-        )
+        numerical_opacity, numerical_rgb_opacity = numerical_gradients(beta, "opacity_value")
+        numerical_covariance, numerical_rgb_covariance = numerical_gradients(beta, "covariance_xx")
         assert_close(
             f"beta={beta} depth opacity gradient",
             analytical_opacity,
@@ -136,12 +127,6 @@ def main() -> int:
                 f"beta={beta} contiguous/expanded RGB gradients differ: "
                 f"contiguous={rgb_contiguous}, expanded={rgb_expanded}"
             )
-        numerical_rgb_opacity = finite_difference(
-            lambda value: rgb_objective(beta, opacity=value), 0.45, 1.0e-3
-        )
-        numerical_rgb_covariance = finite_difference(
-            lambda value: rgb_objective(beta, covariance_xx=value), 0.035, 1.0e-4
-        )
         assert_close(
             f"beta={beta} RGB opacity gradient",
             rgb_expanded[0],
@@ -158,7 +143,7 @@ def main() -> int:
         )
 
         print(
-            f"beta={beta}: depth_repeat_10x=PASS, layouts=PASS, "
+            f"beta={beta}: depth_repeat_{args.repeats}x=PASS, layouts=PASS, "
             f"depth_opacity=({analytical_opacity:.8f}, {numerical_opacity:.8f}), "
             f"depth_cov_xx=({analytical_covariance:.8f}, {numerical_covariance:.8f}), "
             f"rgb_opacity=({rgb_expanded[0]:.8f}, {numerical_rgb_opacity:.8f}), "
