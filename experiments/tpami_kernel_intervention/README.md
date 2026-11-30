@@ -161,6 +161,10 @@ tolerances to points that can cross a discrete boundary.
 
 See [the source audit and isolated V100 instructions](gaussian_equivalence.md).
 
+## Stage 3 extended gradient validation
+
+See [the gradient coverage, numerical method, and V100 instructions](extended_gradient_validation.md).
+
 Training writes `kernel_beta` into the normal `cfg_args`. `render.py` restores
 that saved value by default, accepts an explicit `--kernel_beta` override, and
 falls back to beta 2 for pre-intervention checkpoints whose config lacks it.
