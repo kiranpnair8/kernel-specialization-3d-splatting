@@ -207,43 +207,37 @@ __global__ void computeCov2DCUDA(int P,
 	float c_yy = cov2D[1][1];
 	
 	constexpr float h_var = 0.3f;
-	float d_inside_root = 0.f;
+	float dL_dc_xx = 0.f;
+	float dL_dc_xy = 0.f;
+	float dL_dc_yy = 0.f;
 	if(antialiasing)
 	{
-		const float det_cov = c_xx * c_yy - c_xy * c_xy;
+		const float x = c_xx;
+		const float y = c_yy;
+		const float z = c_xy;
+		const float det_cov = x * y - z * z;
 		c_xx += h_var;
 		c_yy += h_var;
 		const float det_cov_plus_h_cov = c_xx * c_yy - c_xy * c_xy;
-		const float h_convolution_scaling = sqrt(max(0.000025f, det_cov / det_cov_plus_h_cov)); // max for numerical stability
+		const float ratio = det_cov / det_cov_plus_h_cov;
+		const float h_convolution_scaling = sqrt(max(0.000025f, ratio));
 		const float dL_dopacity_v = dL_dopacity[idx];
-		const float d_h_convolution_scaling = dL_dopacity_v * opacities[idx];
 		dL_dopacity[idx] = dL_dopacity_v * h_convolution_scaling;
-		d_inside_root = (det_cov / det_cov_plus_h_cov) <= 0.000025f ? 0.f : d_h_convolution_scaling / (2 * h_convolution_scaling);
+		if (ratio > 0.000025f)
+		{
+			// Differentiate det(C) / det(C + h_var I) at the unfiltered C.
+			// c_xy is a shared symmetric entry, so its derivative includes both positions.
+			const float d_inside_root = dL_dopacity_v * opacities[idx] / (2.f * h_convolution_scaling);
+			const float factor = h_var * d_inside_root / sq(det_cov_plus_h_cov);
+			dL_dc_xx = (y * (y + h_var) + z * z) * factor;
+			dL_dc_yy = (x * (x + h_var) + z * z) * factor;
+			dL_dc_xy = -2.f * z * (h_var + x + y) * factor;
+		}
 	} 
 	else
 	{
 		c_xx += h_var;
 		c_yy += h_var;
-	}
-	
-	float dL_dc_xx = 0;
-	float dL_dc_xy = 0;
-	float dL_dc_yy = 0;
-	if(antialiasing)
-	{
-		// https://www.wolframalpha.com/input?i=d+%28%28x*y+-+z%5E2%29%2F%28%28x%2Bw%29*%28y%2Bw%29+-+z%5E2%29%29+%2Fdx
-		// https://www.wolframalpha.com/input?i=d+%28%28x*y+-+z%5E2%29%2F%28%28x%2Bw%29*%28y%2Bw%29+-+z%5E2%29%29+%2Fdz
-		const float x = c_xx;
-		const float y = c_yy;
-		const float z = c_xy;
-		const float w = h_var;
-		const float denom_f = d_inside_root / sq(w * w + w * (x + y) + x * y - z * z);
-		const float dL_dx = w * (w * y + y * y + z * z) * denom_f;
-		const float dL_dy = w * (w * x + x * x + z * z) * denom_f;
-		const float dL_dz = -2.f * w * z * (w + x + y) * denom_f;
-		dL_dc_xx = dL_dx;
-		dL_dc_yy = dL_dy;
-		dL_dc_xy = dL_dz;
 	}
 	
 	float denom = c_xx * c_yy - c_xy * c_xy;
@@ -373,9 +367,10 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 
 	// Gradients of loss w.r.t. scale
 	glm::vec3* dL_dscale = dL_dscales + idx;
-	dL_dscale->x = glm::dot(Rt[0], dL_dMt[0]);
-	dL_dscale->y = glm::dot(Rt[1], dL_dMt[1]);
-	dL_dscale->z = glm::dot(Rt[2], dL_dMt[2]);
+	// s = mod * scale, so dL/dscale = mod * dL/ds.
+	dL_dscale->x = mod * glm::dot(Rt[0], dL_dMt[0]);
+	dL_dscale->y = mod * glm::dot(Rt[1], dL_dMt[1]);
+	dL_dscale->z = mod * glm::dot(Rt[2], dL_dMt[2]);
 
 	dL_dMt[0] *= s.x;
 	dL_dMt[1] *= s.y;
