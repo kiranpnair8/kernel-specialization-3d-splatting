@@ -2,6 +2,32 @@
 
 import json
 import math
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class IncompleteTraining(ValueError):
+    """The run lacks a complete training record."""
+
+
+def archive_partial_attempt(root, beta, reason):
+    if beta not in (2, 4):
+        raise ValueError("Only beta=2 and beta=4 partial attempts can be archived")
+    run = root / f"beta{beta}"
+    archive_root = root / "partial_attempts"
+    if run.is_symlink() or not run.is_dir() or archive_root.is_symlink():
+        raise ValueError(f"Unsafe partial archive path: {run}")
+    if (run / "summary.json").exists():
+        raise ValueError(f"Refusing to archive a run with an evaluation summary: {run}")
+    archive_root.mkdir(exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix=f"beta{beta}-", dir=archive_root))
+    archived = attempt / run.name
+    run.rename(archived)
+    (attempt / "archive.json").write_text(json.dumps(dict(
+        archived_at=datetime.now(timezone.utc).isoformat(), original=str(run), beta=beta, reason=str(reason),
+    ), indent=2) + "\n", encoding="utf-8")
+    return archived
 
 
 def numpy_metadata_globals(np):
@@ -71,13 +97,20 @@ def completed_training(run, plan, iterations, milestones, interval):
                 "opacity_diagnostics.jsonl", *(f"chkpnt{i}.pth" for i in milestones)]
     missing = [name for name in required if not (run / name).is_file() or not (run / name).stat().st_size]
     if missing:
-        raise ValueError(f"{run}: missing completion evidence: {', '.join(missing)}")
+        raise IncompleteTraining(f"{run}: missing completion evidence: {', '.join(missing)}")
     evidence = {name: trusted_file(run, name) for name in required}
-    if json.loads(evidence["camera_order.json"].read_text(encoding="utf-8")) != expected:
+    actual = json.loads(evidence["camera_order.json"].read_text(encoding="utf-8"))
+    if actual == expected[:len(actual)] and len(actual) < len(expected):
+        raise IncompleteTraining(f"{run}: observed camera sequence ends after {len(actual)} draws")
+    if actual != expected:
         raise ValueError(f"{run}: incomplete or mismatched observed camera sequence")
     observed = rows(evidence["training.jsonl"])
-    if [row["iteration"] for row in observed] != [1, *range(interval, iterations + 1, interval)]:
-        raise ValueError(f"{run}: incomplete training telemetry")
+    schedule = [1, *range(interval, iterations + 1, interval)]
+    sampled = [row["iteration"] for row in observed]
+    if sampled == schedule[:len(sampled)] and len(sampled) < len(schedule):
+        raise IncompleteTraining(f"{run}: training telemetry ends before the last sample")
+    if sampled != schedule:
+        raise ValueError(f"{run}: mismatched training telemetry")
     if any(row["finite"] is not True or row["camera"] != expected[row["iteration"] - 1]
            or not all(math.isfinite(row[key]) for key in ("loss", "l1", "dssim"))
            or row["primitives"] <= 0 for row in observed):

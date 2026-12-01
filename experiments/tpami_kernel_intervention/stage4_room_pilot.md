@@ -56,10 +56,24 @@ python -u "$EXP/scripts/room_pilot.py" --recover --output "$RUN" --rasterizer-di
 
 The command completes β=1 evaluation, runs absent β=2 and β=4 using the
 saved initialization and camera order, and writes `comparison.json`.
-An existing partial beta directory is reported and preserved rather than
-overwritten. When retrying evaluation, preserve an existing
+If β=1 evaluation already completed, recovery checks its provenance,
+checkpoint hashes, primitive counts, ordered per-view metrics, aggregate
+values, and rendered files before skipping it. Incomplete β=2 or β=4
+training with missing completion evidence is moved intact to a unique
+`partial_attempts/` subdirectory after shared manifest verification.
+The archive records the reason, and the replacement starts at iteration
+zero. Contradictory evidence or an invalid existing evaluation summary
+stops recovery. β=1 training is always preserved. When retrying evaluation, preserve an existing
 `comparison.json` separately if it was produced by an earlier CPU-only
 incomplete-run audit. The recovery command will not replace it.
+
+The timing callback is owned by one training attempt and bound to its
+JSONL stream for the duration of the vendored training call. Each sampled
+iteration starts after a CUDA synchronization in the learning-rate
+callback. Its row is flushed after another synchronization at the next
+learning-rate callback, or immediately after successful training return
+for the final iteration. This captures the optimizer and checkpoint work
+that occurs after the training report callback.
 
 ## Opacity-monitor follow-up
 
