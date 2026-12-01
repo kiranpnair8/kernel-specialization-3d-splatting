@@ -19,6 +19,40 @@ finally:
 
 
 class RoomPilotTests(unittest.TestCase):
+    def test_iteration_2000_stops_after_normal_step_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            state = dict(iteration=1999, cursor=1999)
+            trace = []
+            samples = pilot.TrainingSamples(lambda: None)
+
+            class Base:
+                def update_learning_rate(self, i):
+                    trace.append(("lr", i))
+
+            train = SimpleNamespace(GaussianModel=Base, network_gui=SimpleNamespace(try_connect=lambda: None))
+
+            def loop():
+                model = train.GaussianModel()
+                for i in (2000, 2001):
+                    model.update_learning_rate(i)
+                    trace.append(("densify", i))
+                    # Match the vendored loop's strict less-than update gate.
+                    if i < pilot.ITERATIONS:
+                        trace.append(("adam", i))
+                    state.update(iteration=i, cursor=i)
+                    if i == 2000:
+                        (run / "chkpnt2000.pth").write_bytes(b"post-Adam checkpoint")
+                        trace.append(("save", i))
+                        samples.record(dict(iteration=i))
+
+            train.training = loop
+            wrapper = pilot.timed_model(Base, samples, lambda i: pilot.stop_at_checkpoint(i, 2000, state, run))
+            pilot.execute_training(train, run / "training.jsonl", samples, (), {"GaussianModel": wrapper},
+                                   allow_endpoint=True)
+            self.assertEqual(trace, [("lr", 2000), ("densify", 2000), ("adam", 2000), ("save", 2000)])
+            self.assertEqual(json.loads((run / "training.jsonl").read_text())["iteration"], 2000)
+
     def test_execute_training_drives_lr_and_flushes_first_and_final_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "training.jsonl"

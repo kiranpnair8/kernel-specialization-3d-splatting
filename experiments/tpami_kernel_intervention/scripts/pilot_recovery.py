@@ -11,9 +11,9 @@ class IncompleteTraining(ValueError):
     """The run lacks a complete training record."""
 
 
-def archive_partial_attempt(root, beta, reason):
-    if beta not in (2, 4):
-        raise ValueError("Only beta=2 and beta=4 partial attempts can be archived")
+def archive_partial_attempt(root, beta, reason, *, allow_beta1=False):
+    if beta not in ((1, 2, 4) if allow_beta1 else (2, 4)):
+        raise ValueError("Only beta=2 and beta=4 partial attempts can be archived by default")
     run = root / f"beta{beta}"
     archive_root = root / "partial_attempts"
     if run.is_symlink() or not run.is_dir() or archive_root.is_symlink():
@@ -121,11 +121,13 @@ def completed_training(run, plan, iterations, milestones, interval):
         row["size_based"] or row["after"] != row["before"] + row["counts"]["cloned"]
         + row["counts"]["split_children"] - row["counts"]["split_parents"] - row["counts"]["pruned"]
         or row["after"] <= 0 for row in events
-    ) or [row["iteration"] for row in resets] != [3000]:
+    ) or [row["iteration"] for row in resets] != list(range(3000, iterations + 1, 3000)):
         raise ValueError(f"{run}: inconsistent topology or reset record")
     opacity = rows(evidence["opacity_diagnostics.jsonl"])
     opacity = [row for row in opacity if row["phase"] != "restored_checkpoint"]
-    if not any(row["iteration"] == iterations and row["phase"] == "after_opacity_reset" for row in opacity):
+    if iterations == 3000 and not any(
+        row["iteration"] == iterations and row["phase"] == "after_opacity_reset" for row in opacity
+    ):
         raise ValueError(f"{run}: missing final post-reset opacity record")
     if any(row["exact_zero"] or row["out_of_range"] or row["gradient_finite"] is False
            or any(row[key]["nan"] or row[key]["inf"] for key in ("raw_logits", "activated"))

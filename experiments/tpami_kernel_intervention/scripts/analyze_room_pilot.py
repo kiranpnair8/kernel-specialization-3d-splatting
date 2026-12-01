@@ -108,7 +108,8 @@ def validated_runs(root, manifest):
     result = {}
     for beta in BETAS:
         run = root / f"beta{beta}"
-        evidence = completed_training(run, plan, ITERATIONS, MILESTONES, INTERVAL)
+        evidence = completed_training(run, plan, manifest.get("iterations", ITERATIONS),
+                                      manifest.get("milestones", MILESTONES), INTERVAL)
         result[beta] = verify_completed_evaluation(run, manifest, evidence)
     return result
 

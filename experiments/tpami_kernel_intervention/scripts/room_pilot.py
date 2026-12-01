@@ -31,6 +31,18 @@ FIELDS = ("_xyz", "_features_dc", "_features_rest", "_scaling", "_rotation", "_o
 METRICS = {"psnr", "ssim", "lpips"}
 
 
+class PilotEndpointReached(Exception):
+    """The ordinary milestone checkpoint exists and the next step must not start."""
+
+
+def stop_at_checkpoint(iteration, endpoint, current, run):
+    if endpoint < ITERATIONS and iteration == endpoint + 1:
+        if current["iteration"] != endpoint or current["cursor"] != endpoint:
+            raise RuntimeError("Endpoint iteration did not complete")
+        trusted_file(run, f"chkpnt{endpoint}.pth")
+        raise PilotEndpointReached
+
+
 def camera_plan(names, iterations=ITERATIONS, seed=SEED):
     """Mirror the production without-replacement stack with an isolated RNG."""
     if not names or len(names) != len(set(names)):
@@ -79,22 +91,28 @@ class TrainingSamples:
             self.pending = self.started = None
 
 
-def timed_model(base_class, samples):
+def timed_model(base_class, samples, stop_after=None):
     class TimedModel(base_class):
         def update_learning_rate(self, iteration):
+            if stop_after is not None:
+                stop_after(iteration)
             samples.begin(iteration)
             return super().update_learning_rate(iteration)
 
     return TimedModel
 
 
-def execute_training(train, path, samples, training_args, callbacks):
+def execute_training(train, path, samples, training_args, callbacks, *, allow_endpoint=False):
     """Bind the same sample writer to the LR callback for the whole loop."""
     with path.open("x", encoding="utf-8") as stream:
         samples.stream = stream
         try:
-            with patch.multiple(train, **callbacks), patch.object(train.network_gui, "try_connect", lambda: None):
-                train.training(*training_args)
+            try:
+                with patch.multiple(train, **callbacks), patch.object(train.network_gui, "try_connect", lambda: None):
+                    train.training(*training_args)
+            except PilotEndpointReached:
+                if not allow_endpoint:
+                    raise
             # Also flush the final iteration, which has no subsequent LR update.
             samples.flush()
         finally:
@@ -107,7 +125,7 @@ def verify_completed_evaluation(run, manifest, evidence):
     for key, expected in dict(initial_sha256=manifest["initial_sha256"],
                               camera_order_sha256=manifest["camera_order_sha256"],
                               extension_sha256=manifest["runtime"]["extension_sha256"],
-                              iterations=ITERATIONS).items():
+                              iterations=manifest.get("iterations", ITERATIONS)).items():
         if summary.get(key) != expected:
             raise ValueError(f"{run}: existing evaluation summary differs at {key}")
     name = summary.get("evaluation_directory", "evaluation")
@@ -115,7 +133,7 @@ def verify_completed_evaluation(run, manifest, evidence):
             Path(name).name == name and name.startswith("evaluation-recovery-")):
         raise ValueError(f"{run}: invalid evaluation directory name")
     evaluations = summary["evaluation"]
-    if [entry["iteration"] for entry in evaluations] != list(MILESTONES):
+    if [entry["iteration"] for entry in evaluations] != list(manifest.get("milestones", MILESTONES)):
         raise ValueError(f"{run}: incomplete evaluation milestones")
     views = {"train": manifest["train_metric_views"],
              "heldout": [camera["name"] for camera in manifest["heldout_cameras"]]}
@@ -143,9 +161,11 @@ def verify_completed_evaluation(run, manifest, evidence):
 
 def compare(root):
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    endpoint = manifest.get("iterations", ITERATIONS)
+    milestones = manifest.get("milestones", MILESTONES)
     plan = root / "shared/camera_order.json"
     expected_order = [row["camera"] for row in json.loads(plan.read_text(encoding="utf-8"))]
-    if file_digest(plan) != manifest["camera_order_sha256"] or len(expected_order) != ITERATIONS:
+    if file_digest(plan) != manifest["camera_order_sha256"] or len(expected_order) != endpoint:
         raise ValueError("The shared camera plan does not match the manifest")
     rows = []
     for beta in BETAS:
@@ -160,8 +180,8 @@ def compare(root):
                  and observed_order == expected_order
                  and run.get("camera_order_sha256") == manifest["camera_order_sha256"]
                  and run.get("extension_sha256") == manifest["runtime"]["extension_sha256"]
-                 and run.get("iterations") == ITERATIONS
-                 and [row["iteration"] for row in evaluations] == list(MILESTONES)
+                 and run.get("iterations") == endpoint
+                 and [row["iteration"] for row in evaluations] == list(milestones)
                  and all(row["restored"] and row["primitives"] > 0 and all(
                          set(row[split]) == METRICS and all(math.isfinite(v) for v in row[split].values())
                          for split in ("train", "heldout"))
@@ -202,6 +222,21 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def verify_model_protocol(reference, candidate):
+    keys = ("dataset", "ply_sha256", "initial_sha256", "training_cameras", "heldout_cameras",
+            "train_metric_views", "optimizer", "pipeline", "ssim")
+    for key in keys:
+        if reference[key] != candidate[key]:
+            raise ValueError(f"Controlled seed protocol differs at {key}")
+    settings = [{k: v for k, v in record["dataset_options"].items() if k != "model_path"}
+                for record in (reference, candidate)]
+    if settings[0] != settings[1]:
+        raise ValueError("Controlled seed dataset options differ")
+    for key in ("extension_sha256", "pytorch", "cuda", "gpu"):
+        if reference["runtime"][key] != candidate["runtime"][key]:
+            raise ValueError(f"Controlled seed runtime differs at {key}")
+
+
 def train_pilot(args):
     sys.path.insert(0, str(EXP / "tests"))
     from gpu_training_path_validation import runtime
@@ -218,13 +253,18 @@ def train_pilot(args):
 
     def seed_all():
         import numpy as np
-        random.seed(SEED)
-        np.random.seed(SEED)
-        torch.manual_seed(SEED)
-        torch.cuda.manual_seed_all(SEED)
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
 
     root = args.output.resolve()
+    seed, endpoint = args.seed, args.endpoint
+    milestones = MILESTONES if endpoint == ITERATIONS else (endpoint,)
     dataset_path = args.dataset.resolve()
+    require(not root.is_relative_to(dataset_path)
+            and (args.reference_run is None or not root.is_relative_to(args.reference_run.resolve())),
+            "Output must be outside the dataset and seed-42 reference run")
     ply = dataset_path / "sparse/0/points3D.ply"
     require(ply.is_file() and (dataset_path / "images").is_dir(),
             "Prepared Room images and existing sparse/0/points3D.ply are required")
@@ -233,8 +273,11 @@ def train_pilot(args):
     if args.recover:
         previous = json.loads(trusted_file(root, "manifest.json").read_text(encoding="utf-8"))
         recorded_plan = json.loads(trusted_file(root, "shared/camera_order.json").read_text(encoding="utf-8"))
-        require(len(recorded_plan) == ITERATIONS and (root / "beta1").is_dir() and not (root / "beta1").is_symlink(),
-                "Recovery requires the shared plan and the existing beta=1 directory")
+        require(previous["seed"] == seed and previous["iterations"] == endpoint
+                and len(recorded_plan) == endpoint, "Recovery seed or endpoint differs from the shared plan")
+        if seed == SEED:
+            require((root / "beta1").is_dir() and not (root / "beta1").is_symlink(),
+                    "Seed-42 recovery requires the existing beta=1 directory")
         require(file_digest(root / "shared/camera_order.json") == previous["camera_order_sha256"],
                 "Saved camera plan hash mismatch")
         require(previous["runtime"]["extension_sha256"] == EXTENSION_SHA256,
@@ -245,9 +288,9 @@ def train_pilot(args):
             if run.exists():
                 require(run.is_dir() and not run.is_symlink(), f"Invalid beta run directory: {run}")
                 try:
-                    recovered[beta] = completed_training(run, recorded_plan, ITERATIONS, MILESTONES, INTERVAL)
+                    recovered[beta] = completed_training(run, recorded_plan, endpoint, milestones, INTERVAL)
                 except IncompleteTraining as error:
-                    if beta == 1 or (run / "summary.json").exists():
+                    if (seed == SEED and beta == 1) or (run / "summary.json").exists():
                         raise
                     partial.add(beta)
                     print(f"Found incomplete beta={beta} attempt: {error}", flush=True)
@@ -286,7 +329,7 @@ def train_pilot(args):
     exposure_mapping = dict(original.exposure_mapping)
     extent = scene.cameras_extent
     initial_hash = tensor_digest(torch, [initial, exposure_mapping, extent])
-    plan = camera_plan([c.image_name for c in train_cams])
+    plan = camera_plan([c.image_name for c in train_cams], iterations=endpoint, seed=seed)
     if args.recover:
         require(plan == recorded_plan, "Current dataset does not reproduce the saved camera plan")
         shared = restricted_load(trusted_file(root, "shared/initial.pt"), map_location="cpu")
@@ -305,13 +348,18 @@ def train_pilot(args):
 
     train_eval = [train_cams[i * len(train_cams) // min(12, len(train_cams))]
                   for i in range(min(12, len(train_cams)))]
-    manifest = dict(seed=SEED, dataset=str(dataset_path), dataset_images=str((dataset_path / "images").resolve()),
+    manifest = dict(seed=seed, dataset=str(dataset_path), dataset_images=str((dataset_path / "images").resolve()),
                     ply_sha256=file_digest(ply), initial_sha256=initial_hash, camera_order_sha256=order_hash,
                     training_cameras=camera_records(train_cams), heldout_cameras=camera_records(test_cams),
-                    train_metric_views=[c.image_name for c in train_eval], iterations=ITERATIONS,
-                    milestones=MILESTONES, optimizer=vars(opt), dataset_options=vars(dataset),
+                    train_metric_views=[c.image_name for c in train_eval], iterations=endpoint,
+                    milestones=milestones, optimizer=vars(opt), dataset_options=vars(dataset),
                     pipeline=vars(pp.extract(options)), ssim="fused" if train.FUSED_SSIM_AVAILABLE else "torch",
                     runtime=provenance)
+    if args.reference_run:
+        reference = json.loads((args.reference_run / "manifest.json").read_text(encoding="utf-8"))
+        require(reference["seed"] == SEED and 2000 in reference["milestones"]
+                and compare(args.reference_run)["status"] == "passed", "Expected the completed seed-42 pilot")
+        verify_model_protocol(reference, json.loads(json.dumps(manifest)))
     if args.recover:
         canonical = json.loads(json.dumps(manifest))
         for key in previous:
@@ -357,9 +405,9 @@ def train_pilot(args):
         if not is_recovered:
             if beta in partial:
                 try:
-                    completed_training(run, plan, ITERATIONS, MILESTONES, INTERVAL)
+                    completed_training(run, plan, endpoint, milestones, INTERVAL)
                 except IncompleteTraining as error:
-                    archived = archive_partial_attempt(root, beta, error)
+                    archived = archive_partial_attempt(root, beta, error, allow_beta1=seed != SEED)
                 else:
                     raise RuntimeError(f"beta={beta} completed after recovery preflight. Rerun recovery.")
                 print(f"Archived beta={beta} attempt at {archived}; restarting from iteration zero", flush=True)
@@ -387,7 +435,10 @@ def train_pilot(args):
                 diagnose(model, current["iteration"], phase, "sample" if sample else "saturation_count_changed")
             current["last_saturation_count"] = ones
 
-        class PilotModel(timed_model(base_class, samples)):
+        def stop_after(iteration):
+            stop_at_checkpoint(iteration, endpoint, current, run)
+
+        class PilotModel(timed_model(base_class, samples, stop_after)):
             def densify_and_prune(self, *values):
                 validate_model(self, "before_densify", require_state=True)
                 event = dict(iteration=current["iteration"], before=len(self.get_xyz), operations=[],
@@ -491,9 +542,10 @@ def train_pilot(args):
             start = perf_counter()
             execute_training(
                 train, run / "training.jsonl", samples,
-                (dataset, opt, pipe, [], [], list(MILESTONES), None, -1),
+                (dataset, opt, pipe, [], [], list(milestones), None, -1),
                 dict(Scene=scene_factory, GaussianModel=PilotModel, randint=choose_camera,
                      render=record_render, training_report=record_step, prepare_output_and_logger=lambda _: None),
+                allow_endpoint=endpoint < ITERATIONS,
             )
             torch.cuda.synchronize()
             training_sec = perf_counter() - start
@@ -501,9 +553,10 @@ def train_pilot(args):
             require(actual_order == [r["camera"] for r in plan], "Incomplete camera order")
             write_json(run / "camera_order.json", actual_order)
             write_json(run / "topology.json", dict(events=events, opacity_resets=resets))
-            require([r["iteration"] for r in events] == list(range(600, ITERATIONS+1, 100)),
+            require([r["iteration"] for r in events] == list(range(600, endpoint+1, 100)),
                     "Unexpected densification schedule")
-            require([r["iteration"] for r in resets] == [3000] and not any(r["size_based"] for r in events),
+            require([r["iteration"] for r in resets] == list(range(3000, endpoint+1, 3000))
+                    and not any(r["size_based"] for r in events),
                     "Unexpected reset or size-based pruning schedule")
         else:
             evidence = recovered[beta]
@@ -516,13 +569,13 @@ def train_pilot(args):
         if is_recovered and eval_root.exists():
             eval_root = Path(tempfile.mkdtemp(prefix="evaluation-recovery-", dir=run))
         lpips.cuda()
-        for iteration in MILESTONES:
+        for iteration in milestones:
             start = perf_counter()
             checkpoint = trusted_file(run, f"chkpnt{iteration}.pth")
             # These checkpoints were created locally by the vendored training loop.
             saved, saved_iteration = restricted_load(checkpoint)
             count = validate_checkpoint_layout(saved, saved_iteration, iteration, dataset.sh_degree, extent)
-            if iteration == ITERATIONS:
+            if iteration == endpoint:
                 require(count == events[-1]["after"], "Final checkpoint primitive count mismatch")
             if is_recovered:
                 require(count == evidence["milestone_counts"][iteration],
@@ -557,7 +610,7 @@ def train_pilot(args):
                                     evaluation_sec=perf_counter()-start, checkpoint_sha256=file_digest(checkpoint), **score))
             del model, saved
         lpips.cpu()
-        write_json(run / "summary.json", dict(iterations=ITERATIONS, initial_sha256=initial_hash,
+        write_json(run / "summary.json", dict(iterations=endpoint, initial_sha256=initial_hash,
                                              extension_sha256=EXTENSION_SHA256, camera_order_sha256=order_hash,
                                              training_sec_including_monitoring_and_checkpoints=training_sec,
                                              peak_training_allocated_bytes=peak if not is_recovered else None,
@@ -575,9 +628,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dataset", type=Path, default=REPO / "datasets/mipnerf360/room")
     parser.add_argument("--rasterizer-dir", type=Path)
+    parser.add_argument("--seed", type=int, choices=(42, 43, 44), default=42)
+    parser.add_argument("--endpoint", type=int, choices=(2000, 3000), default=3000)
+    parser.add_argument("--reference-run", type=Path)
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--recover", action="store_true", help="Recover the existing locally generated pilot")
     args = parser.parse_args()
+    if not args.report_only and (args.seed, args.endpoint) != (42, 3000) and not (
+            args.seed in (43, 44) and args.endpoint == 2000 and args.reference_run):
+        parser.error("New controlled seeds 43/44 require --endpoint 2000 and --reference-run")
     if args.recover and args.report_only:
         parser.error("--recover and --report-only are mutually exclusive")
     if (args.output / "comparison.json").exists():
