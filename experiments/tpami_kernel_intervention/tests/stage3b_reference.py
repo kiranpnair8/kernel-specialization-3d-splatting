@@ -41,8 +41,7 @@ def project_covariance(cov3d, view, world, width, height, tanx, tany):
     return transform @ cov3d @ transform.transpose(-1, -2), z
 
 
-def fixed_support_render(settings, inputs, active, order, sh_colors=None):
-    """Freeze center masks and order. Use the exact kernel away from the cusp."""
+def projected_terms(settings, inputs):
     world = inputs["means3D"]
     height, width = settings["image_height"], settings["image_width"]
     dtype, device = world.dtype, world.device
@@ -57,23 +56,33 @@ def fixed_support_render(settings, inputs, active, order, sh_colors=None):
     y, x = torch.meshgrid(torch.arange(height, dtype=dtype, device=device),
                           torch.arange(width, dtype=dtype, device=device), indexing="ij")
     pixels = torch.stack((x, y), dim=-1)
+    delta = center[:, None, None, :] - pixels
+    solved = torch.linalg.solve(filtered, delta.reshape(len(world), -1, 2).transpose(1, 2))
+    q = (delta * solved.transpose(1, 2).reshape_as(delta)).sum(dim=-1)
+    return q, opacity, depths, filtered
+
+
+def radial_alpha(q, opacity, beta):
+    if beta == 1:
+        positive = q > 0
+        radial = torch.where(positive, torch.where(positive, q, 1.).sqrt(), 0.)
+    else:
+        radial = q if beta == 2 else q.square()
+    return opacity[:, None, None] * torch.exp(-0.5 * radial)
+
+
+def fixed_support_render(settings, inputs, active, order, sh_colors=None):
+    """Freeze center masks and order. Use the exact kernel away from the cusp."""
+    world = inputs["means3D"]
+    height, width = settings["image_height"], settings["image_width"]
+    q, opacity, depths, _ = projected_terms(settings, inputs)
+    alphas = radial_alpha(q, opacity, settings["kernel_beta"])
     colors = inputs["colors_precomp"] if "colors_precomp" in inputs else sh_colors(inputs, settings).clamp_min(0)
     rgb = world.new_zeros((3, height, width))
     depth = world.new_zeros((1, height, width))
     transmittance = world.new_ones((height, width))
     for i in order:
-        delta = center[i] - pixels
-        # Solve rather than hand-pack the conic, so autograd provides an
-        # independent check of the off-diagonal chain rule.
-        solved = torch.linalg.solve(filtered[i], delta.reshape(-1, 2).T).T.reshape_as(delta)
-        q = (delta * solved).sum(dim=-1)
-        beta = settings["kernel_beta"]
-        if beta == 1:
-            q_positive = q > 0
-            radial = torch.where(q_positive, torch.where(q_positive, q, 1.).sqrt(), 0.)
-        else:
-            radial = q if beta == 2 else q.square()
-        alpha = torch.where(active[i], (opacity[i] * torch.exp(-0.5 * radial)).clamp_max(0.99), 0.)
+        alpha = torch.where(active[i], alphas[i].clamp_max(0.99), 0.)
         weight = alpha * transmittance
         rgb = rgb + colors[i, :, None, None] * weight
         depth = depth + weight / depths[i]

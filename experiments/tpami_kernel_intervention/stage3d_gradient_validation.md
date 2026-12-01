@@ -1,5 +1,7 @@
 # Stage 3D — Interpreting the extended gradient results
 
+See [Stage 3E](stage3e_pilot_readiness.md) for the training-path GPU gates.
+
 The supplied V100 summary for `5eb6da8` + `0e8f9f3` reports passes for the
 original smoke/depth suites, all 18 nonunit-1.12 scale comparisons, all
 β=1 exact-center comparisons, and all 18 dedicated antialiasing scale
