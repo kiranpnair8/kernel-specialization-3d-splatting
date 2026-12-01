@@ -73,7 +73,7 @@ def check_exposure(model, camera_name, iteration):
     return float(lr)
 
 
-def check_model(model, require_state=False, require_grads=False):
+def check_model(model, require_state=False, require_grads=False, *, allow_unit_opacity=False):
     count = len(model.get_xyz)
     require(count > 0, "All primitives were removed")
     optimizer = model.optimizer
@@ -103,7 +103,9 @@ def check_model(model, require_state=False, require_grads=False):
         finite(buffer, name)
     require((model.get_scaling > 0).all(), "Invalid scales")
     finite(model.get_scaling, "activated scales")
-    require(((model.get_opacity > 0) & (model.get_opacity < 1)).all(), "Invalid opacities")
+    opacity = model.get_opacity
+    upper = opacity <= 1 if allow_unit_opacity else opacity < 1
+    require(((opacity > 0) & upper).all(), "Invalid opacities")
     require(torch.allclose(model.get_rotation.norm(dim=1), torch.ones_like(model.get_opacity[:, 0]),
                            atol=1e-6, rtol=1e-6), "Invalid normalized quaternions")
 

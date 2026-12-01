@@ -1,5 +1,45 @@
 # Stage 4 — Controlled Room pilot
 
+## Opacity-monitor follow-up
+
+The first reported pilot initialized 112,627 splats and saved the 500 and
+1000 checkpoints before the strict synthetic opacity check stopped shortly
+after iteration 1400. The traceback did not distinguish lower/upper
+saturation from NaN, Inf or an out-of-range value. The historical failure
+is therefore unclassified. The rerun uses a new directory and starts at
+iteration zero with the same seed and camera-plan generation.
+
+A finite float32 logit can yield an exact sigmoid endpoint. CPU PyTorch
+reproduces sigmoid(20)=1 and sigmoid(-1000)=0 with zero raw gradients.
+For all three kernels, CUDA caps per-pixel alpha at 0.99, so backward
+division by `1-alpha` stays bounded away from zero. The existing CUDA
+backward uses its historical alpha-cap treatment. This safety check
+does not certify its derivatives at clipping boundaries. For β=1/4,
+zero opacity is culled before the support logarithm and opacity one yields
+a finite `log(255)`. β=2 retains its fixed radius and skips zero-alpha
+pixels. The reset uses `inverse_sigmoid(min(opacity, .01))`. One is mapped
+to an interior value before taking the log, whereas zero would map to
+negative infinity if it survived to reset. The monitor conservatively
+rejects zero even when the next opacity prune might remove it.
+
+Before real training, each beta must pass an endpoint probe on the exact
+validated CUDA binary, including finite RGB/depth outputs and gradients,
+zero contribution at zero opacity, positive coverage at opacity one, and
+the expected reset distinction. The pilot accepts opacity one only with
+finite float32 logits that reproduce that sigmoid endpoint and finite
+zero raw gradients wherever a backward gradient exists. It still
+rejects nonfinite or out-of-range values, unsafe zeros, and nonfinite
+gradients or Adam state. No parameters are clamped by the monitor.
+Gate B retains its original open-interval policy.
+
+`opacity_boundary_preflight.json` records the probe outcome.
+`beta*/opacity_diagnostics.jsonl` records finite extrema and quantiles,
+endpoint counts/fractions, invalid counts, raw opacity gradients and
+Adam checks. It is sampled at training log intervals, saturation count
+changes, resets and restored checkpoints. Validation failures append
+and sync their diagnostic row before propagating the exception. The
+documented submission command uses a fresh output directory.
+
 The reported Tesla V100 Stage 3E runs passed Gates A and B for β=1, 2,
 and 4. Gate B exercised cloning, splitting, final pruning, and subsequent
 XYZ updates. The Stage 3 historical failures retain their original verdicts.

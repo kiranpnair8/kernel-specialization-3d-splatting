@@ -111,7 +111,7 @@ def train_pilot(args):
     sys.path.insert(0, str(EXP / "tests"))
     from gpu_training_path_validation import runtime
     from gpu_bounded_training_smoke import check_model, finite, require, topology_counts
-    _, _, provenance = runtime(args.rasterizer_dir, EXTENSION_SHA256)
+    rasterize, _, provenance = runtime(args.rasterizer_dir, EXTENSION_SHA256)
     provenance.update(python_executable=sys.executable, python_version=sys.version,
                       conda_prefix=os.environ.get("CONDA_PREFIX"), slurm_job_id=os.environ.get("SLURM_JOB_ID"))
     import torch
@@ -119,6 +119,7 @@ def train_pilot(args):
     from torchvision.utils import save_image
     from lpipsPyTorch.modules.lpips import LPIPS
     from utils.image_utils import psnr
+    from pilot_opacity import gpu_boundary_probe, opacity_report, persist, saturation_count
 
     def seed_all():
         import numpy as np
@@ -174,6 +175,9 @@ def train_pilot(args):
                     pipeline=vars(pp.extract(options)), ssim="fused" if train.FUSED_SSIM_AVAILABLE else "torch",
                     runtime=provenance)
     write_json(root / "manifest.json", manifest)
+    boundary_evidence = [gpu_boundary_probe(rasterize, original, beta) for beta in BETAS]
+    write_json(root / "opacity_boundary_preflight.json", boundary_evidence)
+    require(all(row["passed"] for row in boundary_evidence), "CUDA opacity boundary preflight failed")
     del original
     scene.gaussians = None
     lpips = LPIPS("vgg", "0.1").eval()
@@ -206,6 +210,21 @@ def train_pilot(args):
         # Keep the measured end-to-end training wall clock separate from evaluation.
         events, resets, actual_order = [], [], []
         current = dict(iteration=0, cursor=0)
+        opacity_log = run / "opacity_diagnostics.jsonl"
+
+        def diagnose(model, iteration, phase, reason):
+            persist(opacity_log, opacity_report(model, beta, iteration, phase, reason))
+
+        def validate_model(model, phase, *, sample=False, **kwargs):
+            try:
+                ones = saturation_count(model, boundary_probe_passed=True)
+                check_model(model, allow_unit_opacity=True, **kwargs)
+            except RuntimeError as error:
+                diagnose(model, current["iteration"], phase, str(error))
+                raise
+            if sample or ones != current.get("last_saturation_count", 0):
+                diagnose(model, current["iteration"], phase, "sample" if sample else "saturation_count_changed")
+            current["last_saturation_count"] = ones
 
         class PilotModel(base_class):
             def update_learning_rate(self, iteration):
@@ -216,13 +235,13 @@ def train_pilot(args):
                 return super().update_learning_rate(iteration)
 
             def densify_and_prune(self, *values):
-                check_model(self, require_state=True)
+                validate_model(self, "before_densify", require_state=True)
                 event = dict(iteration=current["iteration"], before=len(self.get_xyz), operations=[],
                              size_based=values[3] is not None)
                 current.update(event=event, phase="final_prune")
                 super().densify_and_prune(*values)
                 event.update(after=len(self.get_xyz), counts=topology_counts(event))
-                check_model(self, require_state=True)
+                validate_model(self, "after_densify", require_state=True)
                 events.append(event)
 
             def densify_and_clone(self, *values):
@@ -244,8 +263,10 @@ def train_pilot(args):
                 super().prune_points(mask)
 
             def reset_opacity(self):
+                validate_model(self, "before_opacity_reset", sample=True, require_state=True)
                 before = self.get_opacity.detach()
                 super().reset_opacity()
+                validate_model(self, "after_opacity_reset", sample=True, require_state=True)
                 changed = int((self.get_opacity != before).sum())
                 resets.append(dict(iteration=current["iteration"], changed=changed))
 
@@ -268,6 +289,14 @@ def train_pilot(args):
             require(camera.image_name == expected, f"Camera mismatch: expected {expected}")
             current["cursor"] += 1
             actual_order.append(camera.image_name)
+            # Catch unsafe endpoints introduced by the previous Adam step
+            # before the next renderer call reads them.
+            model = values[0]
+            try:
+                saturation_count(model, boundary_probe_passed=True)
+            except RuntimeError as error:
+                diagnose(model, current["cursor"], "before_render", str(error))
+                raise
             image = render(camera, *values, **kwargs)
             current["render"] = image
             return image
@@ -285,12 +314,18 @@ def train_pilot(args):
                 current["iteration"] = iteration
                 result, model = current["render"], stage_scene.gaussians
                 require(current["cursor"] == iteration, "Unexpected number of renders")
-                finite(loss, "training loss")
-                finite(result["render"], "render")
-                finite(result["depth"], "inverse depth")
                 screen = result["viewspace_points"].grad
-                finite(screen, "screen gradients")
-                check_model(model, require_grads=True)
+                try:
+                    finite(loss, "training loss")
+                    finite(result["render"], "render")
+                    finite(result["depth"], "inverse depth")
+                    require(screen is not None, "Missing screen gradient")
+                    finite(screen, "screen gradients")
+                except RuntimeError as error:
+                    diagnose(model, iteration, "after_backward", str(error))
+                    raise
+                validate_model(model, "after_backward", sample=iteration == 1 or iteration % INTERVAL == 0,
+                               require_grads=True)
                 if iteration == 1 or iteration % INTERVAL == 0:
                     torch.cuda.synchronize()
                     radii = result["radii"][result["radii"] > 0]
@@ -337,7 +372,8 @@ def train_pilot(args):
             model = base_class(dataset.sh_degree, opt.optimizer_type)
             replay(model)  # exposure table is not part of upstream capture()
             model.restore(saved, opt)
-            check_model(model, require_state=True)
+            current["iteration"] = iteration
+            validate_model(model, "restored_checkpoint", sample=True, require_state=True)
             require(saved_iteration == iteration and tensor_digest(torch, model.capture()) ==
                     tensor_digest(torch, saved), "Checkpoint roundtrip mismatch")
             score = {}
