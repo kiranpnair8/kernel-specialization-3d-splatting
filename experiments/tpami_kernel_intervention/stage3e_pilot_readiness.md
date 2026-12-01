@@ -63,6 +63,15 @@ directly and starts at SH degree 3 so that eight iterations exercise the
 full SH path. Dataset I/O, point-cloud initialization, viewer, and
 checkpoint persistence are outside the smoke.
 
+The synthetic initializer supplies the exposure mapping, per-camera
+identity affine parameters, and `pretrained_exposures=None` that production
+`Scene` normally obtains from `GaussianModel.create_from_pcd`.
+`training_setup` still constructs both Adam optimizers and schedules.
+The smoke checks the active camera's exposure and its scheduled learning
+rate at every iteration. Exposure application is off with
+`train_test_exp=False`, so the standard exposure Adam step and zeroing
+execute without exposure gradients.
+
 The smoke schedule runs eight iterations with a single event at four.
 It uses `densify_grad_threshold=1e-8` and `percent_dense=.1` solely in the
 smoke to make growth reachable. The fixture has small and larger splats

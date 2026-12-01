@@ -45,6 +45,34 @@ def finite(value, name):
     require(torch.isfinite(value).all(), f"Nonfinite {name}")
 
 
+def initialize_fixture_model(model, tensors, cameras, extent, device):
+    """Supply the model state that Scene normally sets via create_from_pcd."""
+    for attr, value in tensors.items():
+        setattr(model, attr, torch.nn.Parameter(value.to(device=device).clone().contiguous()))
+    model.spatial_lr_scale = extent
+    model.max_radii2D = torch.zeros(len(model.get_xyz), device=device)
+    model.exposure_mapping = {camera.image_name: index for index, camera in enumerate(cameras)}
+    require(len(model.exposure_mapping) == len(cameras), "Duplicate fixture camera names")
+    model.pretrained_exposures = None
+    exposure = torch.eye(3, 4, dtype=model.get_xyz.dtype, device=device)
+    model._exposure = torch.nn.Parameter(exposure.unsqueeze(0).repeat(len(cameras), 1, 1))
+
+
+def check_exposure(model, camera_name, iteration):
+    exposure = model.get_exposure
+    require(exposure.shape == (len(model.exposure_mapping), 3, 4), "Invalid exposure shape")
+    require(model.pretrained_exposures is None, "Expected trainable exposure initialization")
+    finite(exposure, "exposure parameters")
+    finite(model.get_exposure_from_name(camera_name), "camera exposure")
+    group, = model.exposure_optimizer.param_groups
+    param, = group["params"]
+    require(param is exposure and param.requires_grad, "Stale exposure optimizer parameter")
+    lr = group["lr"]
+    require(math.isfinite(lr) and lr == model.exposure_scheduler_args(iteration),
+            "Exposure learning rate was not scheduled")
+    return float(lr)
+
+
 def check_model(model, require_state=False, require_grads=False):
     count = len(model.get_xyz)
     require(count > 0, "All primitives were removed")
@@ -170,11 +198,7 @@ def run_training(train, beta):
         def __init__(self, dataset, model):
             self.gaussians = model
             current["model"] = model
-            for attr, value in tensors.items():
-                setattr(model, attr, torch.nn.Parameter(value.cuda().clone()))
-            model._exposure = torch.nn.Parameter(torch.eye(3, 4, device="cuda")[None].repeat(2, 1, 1))
-            model.spatial_lr_scale = 1.
-            model.max_radii2D = torch.zeros(len(model.get_xyz), device="cuda")
+            initialize_fixture_model(model, tensors, cameras, self.cameras_extent, "cuda")
             # Standard short training would stay at degree zero. Start
             # here at degree 3 to cover the later SH path within eight steps.
             model.active_sh_degree = 3
@@ -200,7 +224,8 @@ def run_training(train, beta):
         require(screen is not None and screen.shape == model.get_xyz.shape, "Missing screen gradient")
         finite(screen, "screen gradient")
         log["steps"].append(dict(iteration=iteration, loss=loss.item(), camera=current["camera"],
-                                 primitives=len(model.get_xyz), screen_gradient_norm=screen.norm().item()))
+                                 primitives=len(model.get_xyz), screen_gradient_norm=screen.norm().item(),
+                                 exposure_lr=check_exposure(model, current["camera"], iteration)))
 
     try:
         with patch.multiple(train, GaussianModel=MonitoredModel, Scene=FixtureScene, render=monitor_render,
