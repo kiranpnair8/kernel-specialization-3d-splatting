@@ -1,5 +1,8 @@
 # Stage 3B — Gradient root causes and targeted validation
 
+See [Stage 3D](stage3d_gradient_validation.md) for the CPU audit of the saved
+reports and the validation gate for pilot training.
+
 The Stage 3 V100 run at `ad06cfa` reported failed numerical checks for
 all three betas. The reported fixture invariants passed, and no RGB
 coefficient or SH coefficient comparisons failed. The HPC report is
