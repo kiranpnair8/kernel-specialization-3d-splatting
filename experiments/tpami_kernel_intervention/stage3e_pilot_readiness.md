@@ -1,5 +1,7 @@
 # Stage 3E — Training-path validation and pilot readiness
 
+Both gates subsequently passed on V100. See [the Stage 4 Room pilot](stage4_room_pilot.md).
+
 Stage 3D's HPC audit preserved the failed historical, corrected, and focused
 verdicts. It found 127 failed rows, with 3 expected nondifferentiability cases
 and 124 unresolved discrepancies. It established no new mathematical defect
