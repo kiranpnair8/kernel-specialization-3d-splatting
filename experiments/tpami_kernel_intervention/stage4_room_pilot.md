@@ -7,8 +7,12 @@ loading stopped. The checkpoint tuple can contain NumPy scalars in
 `spatial_lr_scale` (the COLMAP normalization radius) and in the XYZ Adam
 parameter group's scheduled learning rate. The shared initialization snapshot
 also stores the radius. The loader keeps `weights_only=True` and temporarily
-allowlists NumPy's scalar constructor, dtype, and the concrete float32 and
-float64 dtype classes, including the legacy and current scalar module names.
+registers NumPy dtype metadata and two callable scalar decoders under the
+legacy and current pickle names. Both decoders accept only one float32 or
+float64 scalar payload. [PyTorch 2.5.1](https://github.com/pytorch/pytorch/blob/v2.5.1/torch/_weights_only_unpickler.py#L119-L124)
+resolves safe globals from callable attributes. Tuple aliases require
+PyTorch 2.6 and caused the earlier recovery attempt to stop while loading
+`shared/initial.pt`.
 Unrestricted pickle loading is never used. Use this only on the locally
 generated run artifacts. An allowlist expands what the restricted unpickler
 may construct and is not a sandbox for arbitrary inputs.
@@ -24,8 +28,11 @@ directory is used if the old one already exists. Existing training logs
 and checkpoints are preserved. Training wall time that was never written
 to structured telemetry remains null. Sampled peak allocation is labeled
 separately. The recovery summary prints and saves upper-saturation counts
-from the actual opacity log. Saturation in this run cannot retroactively
-classify the earlier failed run.
+from the actual opacity log. The reported β=1 audit on gpu004 found upper
+saturation in 101 of 117 sampled rows, first at iteration 1415, with a
+maximum of 131 exact-one activations and a maximum fraction of
+`0.0003349158747568025`. This confirms finite upper saturation during the
+successful training run. The original failed run remains unclassified.
 
 Inside the existing gpu004 tmux session, set `RUN` to the exact existing
 pilot directory. The `find` command lists candidates if the variable from

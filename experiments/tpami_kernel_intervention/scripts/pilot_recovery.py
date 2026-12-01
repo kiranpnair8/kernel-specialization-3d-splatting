@@ -4,18 +4,33 @@ import json
 import math
 
 
+def numpy_metadata_globals(np):
+    """Callable-only registrations for the two on-disk NumPy scalar names."""
+    dtypes = (np.dtype("float32"), np.dtype("float64"))
+
+    def scalar_decoder(module):
+        def scalar(dtype, payload):
+            if (type(dtype) not in tuple(type(d) for d in dtypes) or dtype.kind != "f"
+                    or dtype.itemsize not in (4, 8) or type(payload) is not bytes
+                    or len(payload) != dtype.itemsize):
+                raise ValueError("Expected one float32 or float64 NumPy checkpoint scalar")
+            return np.frombuffer(payload, dtype=dtype, count=1)[0]
+
+        # PyTorch 2.5 derives the pickle lookup key from these callable
+        # attributes. Explicit (callable, path) entries require PyTorch 2.6.
+        scalar.__module__ = module
+        scalar.__name__ = scalar.__qualname__ = "scalar"
+        return scalar
+
+    return [np.dtype, *(type(dtype) for dtype in dtypes),
+            *(scalar_decoder(module) for module in ("numpy.core.multiarray", "numpy._core.multiarray"))]
+
+
 def restricted_load(path, **kwargs):
     import numpy as np
     import torch
 
-    # NumPy scalars in the scene extent and position Adam learning rate.
-    # Keep the allowlist local to this call and support NumPy's module rename.
-    scalar = np.core.multiarray.scalar if np.__version__.split(".")[0] == "1" else np._core.multiarray.scalar
-    module = scalar.__module__
-    names = ("numpy.core.multiarray", "numpy._core.multiarray")
-    aliases = [(scalar, f"{name}.scalar") for name in names if name != module]
-    allowed = [scalar, np.dtype, type(np.dtype("float32")), type(np.dtype("float64")), *aliases]
-    with torch.serialization.safe_globals(allowed):
+    with torch.serialization.safe_globals(numpy_metadata_globals(np)):
         return torch.load(path, weights_only=True, **kwargs)
 
 

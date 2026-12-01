@@ -4,12 +4,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 try:
-    from pilot_recovery import completed_training, restricted_load, validate_checkpoint_layout
+    from pilot_recovery import completed_training, numpy_metadata_globals, restricted_load, validate_checkpoint_layout
 finally:
     sys.path.pop(0)
 
@@ -83,6 +84,32 @@ class PilotRecoveryTests(unittest.TestCase):
                         data = data.replace(first, second)
                     writer.writestr(name, data)
             self.assertEqual(restricted_load(alternate, map_location="cpu")[1], 500)
+            # Emulate the resolver in PyTorch 2.5.1, which reads
+            # __module__/__name__ on every entry and crashes on tuples.
+            def callable_only_resolver():
+                return {f"{item.__module__}.{item.__name__}": item
+                        for item in torch.serialization.get_safe_globals()}
+
+            before = list(torch.serialization.get_safe_globals())
+            with patch.object(torch._weights_only_unpickler, "_get_user_allowed_globals", callable_only_resolver):
+                for path in (checkpoint, alternate):
+                    restored, step = restricted_load(path, map_location="cpu")
+                    self.assertEqual(step, 500)
+                    self.assertIs(type(restored[-1]), np.float32)
+                    self.assertIs(type(restored[-2]["param_groups"][0]["lr"]), np.float64)
+            self.assertCountEqual(torch.serialization.get_safe_globals(), before)
             torch.save(PurePosixPath("unknown-global"), checkpoint)
             with self.assertRaisesRegex(Exception, "Unsupported global"):
                 restricted_load(checkpoint, map_location="cpu")
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "Requires NumPy")
+    def test_callable_decoders_reject_other_dtypes_and_payloads(self):
+        import numpy as np
+
+        entries = numpy_metadata_globals(np)
+        self.assertTrue(all(callable(item) for item in entries))
+        for decoder in entries[-2:]:
+            with self.assertRaisesRegex(ValueError, "one float32 or float64"):
+                decoder(np.dtype("int64"), b"\0" * 8)
+            with self.assertRaisesRegex(ValueError, "one float32 or float64"):
+                decoder(np.dtype("float32"), b"\0" * 8)
