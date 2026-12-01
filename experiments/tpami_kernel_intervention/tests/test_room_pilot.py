@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
 
@@ -8,7 +9,11 @@ import unittest
 _path = Path(__file__).resolve().parents[1] / "scripts/room_pilot.py"
 _spec = importlib.util.spec_from_file_location("room_pilot", _path)
 pilot = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pilot)
+sys.path.insert(0, str(_path.parent))
+try:
+    _spec.loader.exec_module(pilot)
+finally:
+    sys.path.pop(0)
 
 
 class RoomPilotTests(unittest.TestCase):

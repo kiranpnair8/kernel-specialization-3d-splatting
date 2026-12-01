@@ -11,8 +11,11 @@ import os
 from pathlib import Path
 import random
 import sys
+import tempfile
 from time import perf_counter
 from unittest.mock import patch
+
+from pilot_recovery import completed_training, restricted_load, trusted_file, validate_checkpoint_layout
 
 EXP = Path(__file__).resolve().parents[1]
 REPO = EXP.parents[1]
@@ -133,18 +136,42 @@ def train_pilot(args):
     ply = dataset_path / "sparse/0/points3D.ply"
     require(ply.is_file() and (dataset_path / "images").is_dir(),
             "Prepared Room images and existing sparse/0/points3D.ply are required")
-    root.mkdir(parents=True, exist_ok=False)
+    if args.recover:
+        previous = json.loads(trusted_file(root, "manifest.json").read_text(encoding="utf-8"))
+        recorded_plan = json.loads(trusted_file(root, "shared/camera_order.json").read_text(encoding="utf-8"))
+        require(len(recorded_plan) == ITERATIONS and (root / "beta1").is_dir() and not (root / "beta1").is_symlink(),
+                "Recovery requires the shared plan and the existing beta=1 directory")
+        require(file_digest(root / "shared/camera_order.json") == previous["camera_order_sha256"],
+                "Saved camera plan hash mismatch")
+        require(previous["runtime"]["extension_sha256"] == EXTENSION_SHA256,
+                "Training manifest has the wrong CUDA binary hash")
+        recovered = {}
+        for beta in BETAS:
+            run = root / f"beta{beta}"
+            if run.exists():
+                require(run.is_dir() and not run.is_symlink(), f"Invalid beta run directory: {run}")
+                recovered[beta] = completed_training(run, recorded_plan, ITERATIONS, MILESTONES, INTERVAL)
+                print(f"Verified saved beta={beta} training evidence; opacity {recovered[beta]['opacity']}", flush=True)
+    else:
+        root.mkdir(parents=True, exist_ok=False)
+        recovered = {}
     parser = argparse.ArgumentParser()
     mp, op, pp = train.ModelParams(parser), train.OptimizationParams(parser), train.PipelineParams(parser)
     options = parser.parse_args(["-s", str(dataset_path), "-m", str(root / "shared"),
                                  "--eval", "-r", "1", "--data_device", "cpu",
                                  "--iterations", str(ITERATIONS)])
     dataset, opt = mp.extract(options), op.extract(options)
-    Path(dataset.model_path).mkdir()
     seed_all()
     base_class, render = train.GaussianModel, train.render
     original = base_class(dataset.sh_degree, opt.optimizer_type)
-    scene = train.Scene(dataset, original, shuffle=False)
+    if args.recover:
+        with tempfile.TemporaryDirectory(prefix="exp5-room-recovery-") as scratch:
+            temporary_dataset = copy(dataset)
+            temporary_dataset.model_path = scratch
+            scene = train.Scene(temporary_dataset, original, shuffle=False)
+    else:
+        Path(dataset.model_path).mkdir()
+        scene = train.Scene(dataset, original, shuffle=False)
     train_cams, test_cams = scene.getTrainCameras(), scene.getTestCameras()
     require(len(test_cams) == 39 and bool(train_cams), "Unexpected Room camera split")
     require(not ({c.image_name for c in train_cams} & {c.image_name for c in test_cams}), "Split overlap")
@@ -155,9 +182,16 @@ def train_pilot(args):
     exposure_mapping = dict(original.exposure_mapping)
     extent = scene.cameras_extent
     initial_hash = tensor_digest(torch, [initial, exposure_mapping, extent])
-    torch.save(dict(tensors=initial, exposure_mapping=exposure_mapping, extent=extent), root / "shared/initial.pt")
     plan = camera_plan([c.image_name for c in train_cams])
-    write_json(root / "shared/camera_order.json", plan)
+    if args.recover:
+        require(plan == recorded_plan, "Current dataset does not reproduce the saved camera plan")
+        shared = restricted_load(trusted_file(root, "shared/initial.pt"), map_location="cpu")
+        initial, exposure_mapping, extent = shared["tensors"], shared["exposure_mapping"], shared["extent"]
+        initial_hash = tensor_digest(torch, [initial, exposure_mapping, extent])
+        require(initial_hash == previous["initial_sha256"], "Shared initialization hash mismatch")
+    else:
+        torch.save(dict(tensors=initial, exposure_mapping=exposure_mapping, extent=extent), root / "shared/initial.pt")
+        write_json(root / "shared/camera_order.json", plan)
     order_hash = file_digest(root / "shared/camera_order.json")
 
     def camera_records(cameras):
@@ -174,9 +208,18 @@ def train_pilot(args):
                     milestones=MILESTONES, optimizer=vars(opt), dataset_options=vars(dataset),
                     pipeline=vars(pp.extract(options)), ssim="fused" if train.FUSED_SSIM_AVAILABLE else "torch",
                     runtime=provenance)
-    write_json(root / "manifest.json", manifest)
+    if args.recover:
+        canonical = json.loads(json.dumps(manifest))
+        for key in previous:
+            if key != "runtime":
+                require(previous[key] == canonical[key], f"Recovery manifest differs at {key}")
+        for key in ("pytorch", "cuda", "gpu"):
+            require(previous["runtime"][key] == provenance[key], f"Recovery runtime differs at {key}")
+    else:
+        write_json(root / "manifest.json", manifest)
     boundary_evidence = [gpu_boundary_probe(rasterize, original, beta) for beta in BETAS]
-    write_json(root / "opacity_boundary_preflight.json", boundary_evidence)
+    if not args.recover:
+        write_json(root / "opacity_boundary_preflight.json", boundary_evidence)
     require(all(row["passed"] for row in boundary_evidence), "CUDA opacity boundary preflight failed")
     del original
     scene.gaussians = None
@@ -203,14 +246,20 @@ def train_pilot(args):
         seed_all()
         torch.cuda.empty_cache()
         run = root / f"beta{beta}"
-        run.mkdir()
+        is_recovered = beta in recovered
+        if is_recovered:
+            if (run / "summary.json").is_file():
+                print(f"Preserving existing beta={beta} evaluation summary", flush=True)
+                continue
+        else:
+            run.mkdir()
         dataset.model_path = str(run)
         options.kernel_beta = beta
         pipe = pp.extract(options)
         # Keep the measured end-to-end training wall clock separate from evaluation.
         events, resets, actual_order = [], [], []
         current = dict(iteration=0, cursor=0)
-        opacity_log = run / "opacity_diagnostics.jsonl"
+        opacity_log = run / ("recovery_opacity_diagnostics.jsonl" if is_recovered else "opacity_diagnostics.jsonl")
 
         def diagnose(model, iteration, phase, reason):
             persist(opacity_log, opacity_report(model, beta, iteration, phase, reason))
@@ -301,74 +350,92 @@ def train_pilot(args):
             current["render"] = image
             return image
 
-        with (run / "training.jsonl").open("x", encoding="utf-8") as stream:
-            def finish_sample():
-                row = current.pop("sample", None)
-                if row is not None:
-                    torch.cuda.synchronize()
-                    row["iteration_wall_ms_including_monitoring"] = 1000 * (perf_counter() - current.pop("sample_start"))
-                    stream.write(json.dumps(row, allow_nan=False) + "\n")
-                    stream.flush()
+        def execute_training():
+            with (run / "training.jsonl").open("x", encoding="utf-8") as stream:
+                def finish_sample():
+                    row = current.pop("sample", None)
+                    if row is not None:
+                        torch.cuda.synchronize()
+                        row["iteration_wall_ms_including_monitoring"] = 1000 * (perf_counter() - current.pop("sample_start"))
+                        stream.write(json.dumps(row, allow_nan=False) + "\n")
+                        stream.flush()
 
-            def record_step(_writer, iteration, l1, loss, _loss_fn, elapsed, _tests, stage_scene, *_):
-                current["iteration"] = iteration
-                result, model = current["render"], stage_scene.gaussians
-                require(current["cursor"] == iteration, "Unexpected number of renders")
-                screen = result["viewspace_points"].grad
-                try:
-                    finite(loss, "training loss")
-                    finite(result["render"], "render")
-                    finite(result["depth"], "inverse depth")
-                    require(screen is not None, "Missing screen gradient")
-                    finite(screen, "screen gradients")
-                except RuntimeError as error:
-                    diagnose(model, iteration, "after_backward", str(error))
-                    raise
-                validate_model(model, "after_backward", sample=iteration == 1 or iteration % INTERVAL == 0,
-                               require_grads=True)
-                if iteration == 1 or iteration % INTERVAL == 0:
-                    torch.cuda.synchronize()
-                    radii = result["radii"][result["radii"] > 0]
-                    dssim = (loss.item() - (1-opt.lambda_dssim)*l1.item())/opt.lambda_dssim
-                    row = dict(iteration=iteration, camera=actual_order[-1], loss=loss.item(), l1=l1.item(),
-                               dssim=dssim, ssim=1-dssim,
-                               depth_loss=0., primitives=len(model.get_xyz), visible=len(radii),
-                               render_backward_ms=elapsed, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
-                               peak_reserved_bytes=torch.cuda.max_memory_reserved(), opacity=distribution(model.get_opacity),
-                               scale=distribution(model.get_scaling), screen_xy_norm=distribution(screen[:, :2].norm(dim=1)),
-                               radii=distribution(radii), radius_square_work_proxy=int((2*radii.long()+1).square().sum()),
-                               finite=True)
-                    current["sample"] = row
+                def record_step(_writer, iteration, l1, loss, _loss_fn, elapsed, _tests, stage_scene, *_):
+                    current["iteration"] = iteration
+                    result, model = current["render"], stage_scene.gaussians
+                    require(current["cursor"] == iteration, "Unexpected number of renders")
+                    screen = result["viewspace_points"].grad
+                    try:
+                        finite(loss, "training loss")
+                        finite(result["render"], "render")
+                        finite(result["depth"], "inverse depth")
+                        require(screen is not None, "Missing screen gradient")
+                        finite(screen, "screen gradients")
+                    except RuntimeError as error:
+                        diagnose(model, iteration, "after_backward", str(error))
+                        raise
+                    validate_model(model, "after_backward", sample=iteration == 1 or iteration % INTERVAL == 0,
+                                   require_grads=True)
+                    if iteration == 1 or iteration % INTERVAL == 0:
+                        torch.cuda.synchronize()
+                        radii = result["radii"][result["radii"] > 0]
+                        dssim = (loss.item() - (1-opt.lambda_dssim)*l1.item())/opt.lambda_dssim
+                        row = dict(iteration=iteration, camera=actual_order[-1], loss=loss.item(), l1=l1.item(),
+                                   dssim=dssim, ssim=1-dssim,
+                                   depth_loss=0., primitives=len(model.get_xyz), visible=len(radii),
+                                   render_backward_ms=elapsed, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                                   peak_reserved_bytes=torch.cuda.max_memory_reserved(), opacity=distribution(model.get_opacity),
+                                   scale=distribution(model.get_scaling), screen_xy_norm=distribution(screen[:, :2].norm(dim=1)),
+                                   radii=distribution(radii), radius_square_work_proxy=int((2*radii.long()+1).square().sum()),
+                                   finite=True)
+                        current["sample"] = row
 
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            start = perf_counter()
-            with ExitStack() as stack:
-                stack.enter_context(patch.multiple(train, Scene=scene_factory, GaussianModel=PilotModel,
-                                                   randint=choose_camera, render=record_render,
-                                                   training_report=record_step, prepare_output_and_logger=lambda _: None))
-                stack.enter_context(patch.object(train.network_gui, "try_connect", lambda: None))
-                train.training(dataset, opt, pipe, [], [], list(MILESTONES), None, -1)
-            finish_sample()
-            torch.cuda.synchronize()
-            training_sec = perf_counter() - start
-            peak = torch.cuda.max_memory_allocated()
-            require(actual_order == [r["camera"] for r in plan], "Incomplete camera order")
-            write_json(run / "camera_order.json", actual_order)
-            write_json(run / "topology.json", dict(events=events, opacity_resets=resets))
-            require([r["iteration"] for r in events] == list(range(600, ITERATIONS+1, 100)),
-                    "Unexpected densification schedule")
-            require([r["iteration"] for r in resets] == [3000] and not any(r["size_based"] for r in events),
-                    "Unexpected reset or size-based pruning schedule")
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                start = perf_counter()
+                with ExitStack() as stack:
+                    stack.enter_context(patch.multiple(train, Scene=scene_factory, GaussianModel=PilotModel,
+                                                       randint=choose_camera, render=record_render,
+                                                       training_report=record_step, prepare_output_and_logger=lambda _: None))
+                    stack.enter_context(patch.object(train.network_gui, "try_connect", lambda: None))
+                    train.training(dataset, opt, pipe, [], [], list(MILESTONES), None, -1)
+                finish_sample()
+                torch.cuda.synchronize()
+                training_sec = perf_counter() - start
+                peak = torch.cuda.max_memory_allocated()
+                require(actual_order == [r["camera"] for r in plan], "Incomplete camera order")
+                write_json(run / "camera_order.json", actual_order)
+                write_json(run / "topology.json", dict(events=events, opacity_resets=resets))
+                require([r["iteration"] for r in events] == list(range(600, ITERATIONS+1, 100)),
+                        "Unexpected densification schedule")
+                require([r["iteration"] for r in resets] == [3000] and not any(r["size_based"] for r in events),
+                        "Unexpected reset or size-based pruning schedule")
+            return training_sec, peak
+
+        if not is_recovered:
+            training_sec, peak = execute_training()
+        else:
+            evidence = recovered[beta]
+            events, resets = evidence["events"], evidence["resets"]
+            training_sec, peak = None, evidence["sampled_peak_allocated_bytes"]
         current.clear()
 
         evaluations = []
+        eval_root = run / "evaluation"
+        if is_recovered and eval_root.exists():
+            eval_root = Path(tempfile.mkdtemp(prefix="evaluation-recovery-", dir=run))
         lpips.cuda()
         for iteration in MILESTONES:
             start = perf_counter()
-            checkpoint = run / f"chkpnt{iteration}.pth"
+            checkpoint = trusted_file(run, f"chkpnt{iteration}.pth")
             # These checkpoints were created locally by the vendored training loop.
-            saved, saved_iteration = torch.load(checkpoint, weights_only=True)
+            saved, saved_iteration = restricted_load(checkpoint)
+            count = validate_checkpoint_layout(saved, saved_iteration, iteration, dataset.sh_degree, extent)
+            if iteration == ITERATIONS:
+                require(count == events[-1]["after"], "Final checkpoint primitive count mismatch")
+            if is_recovered:
+                require(count == evidence["milestone_counts"][iteration],
+                        f"Checkpoint primitive count disagrees with iteration {iteration} telemetry")
             model = base_class(dataset.sh_degree, opt.optimizer_type)
             replay(model)  # exposure table is not part of upstream capture()
             model.restore(saved, opt)
@@ -378,7 +445,7 @@ def train_pilot(args):
                     tensor_digest(torch, saved), "Checkpoint roundtrip mismatch")
             score = {}
             for split, cameras in (("train", train_eval), ("heldout", test_cams)):
-                directory = run / "evaluation" / f"iter{iteration}" / split
+                directory = eval_root / f"iter{iteration}" / split
                 directory.mkdir(parents=True)
                 per_view = []
                 with torch.no_grad():
@@ -402,9 +469,14 @@ def train_pilot(args):
         write_json(run / "summary.json", dict(iterations=ITERATIONS, initial_sha256=initial_hash,
                                              extension_sha256=EXTENSION_SHA256, camera_order_sha256=order_hash,
                                              training_sec_including_monitoring_and_checkpoints=training_sec,
-                                             peak_training_allocated_bytes=peak, evaluation=evaluations,
+                                             peak_training_allocated_bytes=peak if not is_recovered else None,
+                                             sampled_peak_training_allocated_bytes=peak if is_recovered else None,
+                                             recovered_training=is_recovered, evaluation_directory=eval_root.name,
+                                             recovery_runtime=provenance if is_recovered else None,
+                                             recovered_opacity=recovered[beta]["opacity"] if is_recovered else None,
+                                             evaluation=evaluations,
                                              topology_events=len(events), opacity_resets=resets))
-        print(f"beta={beta} complete in {training_sec:.1f} training seconds", flush=True)
+        print(f"beta={beta} evaluation complete (reused training: {is_recovered})", flush=True)
 
 
 def main():
@@ -413,7 +485,12 @@ def main():
     parser.add_argument("--dataset", type=Path, default=REPO / "datasets/mipnerf360/room")
     parser.add_argument("--rasterizer-dir", type=Path)
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--recover", action="store_true", help="Recover the existing locally generated pilot")
     args = parser.parse_args()
+    if args.recover and args.report_only:
+        parser.error("--recover and --report-only are mutually exclusive")
+    if (args.output / "comparison.json").exists():
+        parser.error("comparison.json already exists. Preserve it separately before running this command.")
     if not args.report_only:
         train_pilot(args)
     report = compare(args.output)

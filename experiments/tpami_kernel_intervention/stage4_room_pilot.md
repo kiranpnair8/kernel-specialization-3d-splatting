@@ -1,5 +1,59 @@
 # Stage 4 — Controlled Room pilot
 
+## Recover the existing β=1 pilot
+
+The `cc751c4` run reportedly completed β=1 training on gpu004 before checkpoint
+loading stopped. The checkpoint tuple can contain NumPy scalars in
+`spatial_lr_scale` (the COLMAP normalization radius) and in the XYZ Adam
+parameter group's scheduled learning rate. The shared initialization snapshot
+also stores the radius. The loader keeps `weights_only=True` and temporarily
+allowlists NumPy's scalar constructor, dtype, and the concrete float32 and
+float64 dtype classes, including the legacy and current scalar module names.
+Unrestricted pickle loading is never used. Use this only on the locally
+generated run artifacts. An allowlist expands what the restricted unpickler
+may construct and is not a sandbox for arbitrary inputs.
+
+Recovery verifies the original manifest, extension hash, dataset and
+camera hashes, shared tensors, exact observed sequence, all sampled
+iterations, topology accounting, final reset and opacity evidence, and
+the presence of all four checkpoints. Each checkpoint must restore with
+its expected iteration, SH degree and primitive count. Existing finite
+parameter and Adam checks and the full recapture digest still apply.
+Missing evidence stops recovery with a specific error. A new evaluation
+directory is used if the old one already exists. Existing training logs
+and checkpoints are preserved. Training wall time that was never written
+to structured telemetry remains null. Sampled peak allocation is labeled
+separately. The recovery summary prints and saves upper-saturation counts
+from the actual opacity log. Saturation in this run cannot retroactively
+classify the earlier failed run.
+
+Inside the existing gpu004 tmux session, set `RUN` to the exact existing
+pilot directory. The `find` command lists candidates if the variable from
+the original launch is unavailable.
+
+```bash
+cd /home/rizk_lab/shared/kiran/kernel-specialization-3d-splatting
+git switch experiment5-controlled-kernels
+git pull --ff-only origin experiment5-controlled-kernels
+conda activate /home/rizk_lab/shared/kiran/envs/kernel_exp5
+module load cuda/12.3
+
+EXP=experiments/tpami_kernel_intervention
+find "outputs/$EXP" -path '*/beta1/chkpnt3000.pth' -print
+RUN=/absolute/path/to/the/existing/room_seed42_opacity_audit_run
+SOURCE=results/exp5_stage3b/run.c4cw6FKH/stage3b.json
+BUILD=$(python -c 'import json,pathlib,sys; print(pathlib.Path(json.load(open(sys.argv[1]))["package"]).parent.parent)' "$SOURCE")
+export PYTHONHASHSEED=42
+python -u "$EXP/scripts/room_pilot.py" --recover --output "$RUN" --rasterizer-dir "$BUILD"
+```
+
+The command completes β=1 evaluation, runs absent β=2 and β=4 using the
+saved initialization and camera order, and writes `comparison.json`.
+An existing partial beta directory is reported and preserved rather than
+overwritten. When retrying evaluation, preserve an existing
+`comparison.json` separately if it was produced by an earlier CPU-only
+incomplete-run audit. The recovery command will not replace it.
+
 ## Opacity-monitor follow-up
 
 The first reported pilot initialized 112,627 splats and saved the 500 and
