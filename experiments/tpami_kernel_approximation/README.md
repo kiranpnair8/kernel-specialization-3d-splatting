@@ -1,5 +1,7 @@
 # Experiment 6A — Analytical verification and fixed 1D dictionaries
 
+Stage 6B has a separate [learned-dictionary runbook and review checkpoint](stage6b_learned_dictionaries.md).
+
 See the [review protocol](../../docs/experiment6_intrinsic_spatial_kernel_approximation.md) for the larger experimental design. This stage is CPU-only and uses a frozen development bank. It makes no statistical claim about a population of targets.
 
 ## Run from the repository root
