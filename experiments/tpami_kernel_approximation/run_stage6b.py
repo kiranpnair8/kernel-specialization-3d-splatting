@@ -214,7 +214,7 @@ def stage6a_inputs(path):
     return data
 
 
-def write(output, tables, summary, stem="stage6b_summary"):
+def write(output, tables, summary, stem="stage6b_summary", *, write_notes=True):
     for name, rows in tables.items():
         if not rows:
             continue
@@ -226,12 +226,13 @@ def write(output, tables, summary, stem="stage6b_summary"):
                               for k, v in row.items()} for row in rows)
     (output/f"{stem}.json").write_text(
         json.dumps(dict(summary=summary, **tables), allow_nan=False, indent=2), encoding="utf-8")
-    bullets = [f"- {key}: {value}" for key, value in summary.items()]
-    (output/"timing_and_convergence.md").write_text(
-        "# Stage 6B timing and convergence\n\n" + "\n".join(bullets) + "\n\n"
-        "These are feasible numerical fits. The dense search gives a discrete optimum over sampled "
-        "geometries and supplies no continuous-domain lower bound. See the individual restart, "
-        "solver, and quadrature records for unresolved cases.\n", encoding="utf-8")
+    if write_notes:
+        bullets = [f"- {key}: {value}" for key, value in summary.items()]
+        (output/"timing_and_convergence.md").write_text(
+            "# Stage 6B timing and convergence\n\n" + "\n".join(bullets) + "\n\n"
+            "These are feasible numerical fits. The dense search gives a discrete optimum over sampled "
+            "geometries and supplies no continuous-domain lower bound. See the individual restart, "
+            "solver, and quadrature records for unresolved cases.\n", encoding="utf-8")
 
 
 def summarize(mode, tables, elapsed, reference):
