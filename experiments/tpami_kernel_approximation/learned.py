@@ -34,7 +34,7 @@ def bounds(count):
     return [(-1., 1.)] * count + [(np.log(MIN_WIDTH), np.log(MAX_WIDTH))] * count
 
 
-def starts(count, seed=607, random_only=0):
+def starts(count, seed=607, random_only=0, size=4):
     bank = []
     audit = []
     for ratio in LATTICE_RATIOS:
@@ -44,7 +44,9 @@ def starts(count, seed=607, random_only=0):
         if admissible and not random_only:
             bank.append((f"lattice_{ratio:g}", pack(centers, np.full(count, width))))
     rng = np.random.default_rng(np.random.SeedSequence([seed, count]))
-    while len(bank) < (random_only or 4):
+    if not random_only and len(bank) > size:
+        raise ValueError("Start count cannot omit an admissible lattice")
+    while len(bank) < (random_only or size):
         centers = np.sort(rng.uniform(-1, 1, count))
         log_width = rng.uniform(np.log(MIN_WIDTH), np.log(MAX_WIDTH), count)
         bank.append((f"random_{seed}_{len(bank)}", np.r_[centers, log_width]))
@@ -98,47 +100,59 @@ def inner(matrix, values, cap):
     coefficients, _, rank, singular = np.linalg.lstsq(matrix, values, rcond=RCOND)
     uncapped = coefficients
     if cap is None or np.max(np.abs(coefficients)) <= cap:
-        return coefficients, uncapped, int(rank), singular, "svd", 0, True
+        return coefficients, uncapped, int(rank), singular, "svd", 0, True, 1
     limits = [(-cap, cap)] * matrix.shape[1]
-    for algorithm in ("bvls", "trf"):
+    for calls, algorithm in enumerate(("bvls", "trf"), start=2):
         result = lsq_linear(matrix, values, bounds=(-cap, cap), method=algorithm,
                             tol=1e-12, max_iter=300)
         residual = matrix @ result.x - values
         error = projected_norm(result.x, matrix.T @ residual, limits)
         feasible = np.max(np.abs(result.x)) <= cap + 1e-10
         if feasible and error <= KKT_TOL:
-            return result.x, uncapped, int(rank), singular, algorithm, int(result.status), True
-    return result.x, uncapped, int(rank), singular, algorithm, int(result.status), False
+            return result.x, uncapped, int(rank), singular, algorithm, int(result.status), True, calls
+    return result.x, uncapped, int(rank), singular, algorithm, int(result.status), False, calls
 
 
-def fit_geometry(target, points, beta, cap=CAP, *, quadrature=fitting_quadrature):
+def fit_geometry(target, points, beta, cap=CAP, *, quadrature=fitting_quadrature, coefficients=None):
     x, weights = quadrature(target, points)
     weights /= 2
     matrix, dc, dh = basis(x, points, beta, derivative=True)
     values = target.evaluate(x)
     a, y = weighted_system(matrix, values, weights)
-    coef, uncapped, rank, singular, solver, status, valid = inner(a, y, cap)
+    if coefficients is None:
+        coef, uncapped, rank, singular, solver, status, valid, calls = inner(a, y, cap)
+        svd_loss = float(np.linalg.norm(a @ uncapped - y)**2)
+    else:
+        coef = np.asarray(coefficients, dtype=np.float64).copy()
+        singular = np.linalg.svd(a, compute_uv=False)
+        rank = int(np.count_nonzero(singular > singular[0] * RCOND))
+        solver, status, valid, calls, svd_loss = "supplied", 0, True, 0, None
     residual = matrix @ coef - values
     weighted = 2 * weights * residual
     gradient = np.r_[weighted @ dc, weighted @ dh] * np.tile(coef[1:], 2)
     kkt = projected_norm(coef, a.T @ (a @ coef - y), [(-cap, cap)] * len(coef)) if cap else 0.0
+    feasible = bool(np.all(np.isfinite(np.r_[points, coef, gradient, residual])) and
+                    (cap is None or np.max(np.abs(coef)) <= cap + 1e-10) and
+                    all(lo-1e-12 <= x <= hi+1e-12 for x, (lo, hi) in zip(points, bounds(len(points)//2))))
     return dict(loss=float(weights @ residual**2), gradient=gradient, coefficients=coef,
-                svd_loss=float(np.linalg.norm(a @ uncapped - y)**2), inner_rank=rank,
+                svd_loss=svd_loss, inner_rank=rank,
                 singular_values=singular, inner_solver=solver, inner_status=status,
-                inner_kkt=kkt, inner_valid=bool(valid and kkt <= KKT_TOL), geometry=points.copy())
+                inner_kkt=kkt, inner_valid=bool(valid and feasible and kkt <= KKT_TOL),
+                feasible=feasible, coefficient_solver_calls=calls, geometry=points.copy())
 
 
 class EvaluationBudget(Exception):
     pass
 
 
-def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
+def optimize(target, beta, start, evaluations, cap=CAP, joint=False, gradient_free=False):
     """Retain any best valid point evaluated, including rejected trial steps."""
     start_time = perf_counter()
     limits = bounds(len(start) // 2)
     initial = fit_geometry(target, start, beta, cap)
     best = initial if initial["inner_valid"] else None
     evaluation_count = 1
+    inner_calls = initial["coefficient_solver_calls"]
     history = []
     invalid = int(best is None)
     params = start
@@ -148,8 +162,8 @@ def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
     first_reduced_call = True
 
     def objective(parameters):
-        nonlocal evaluation_count, best, invalid, first_reduced_call
-        if not joint and first_reduced_call:
+        nonlocal evaluation_count, best, invalid, first_reduced_call, inner_calls
+        if not joint and first_reduced_call and np.array_equal(parameters, start):
             first_reduced_call = False
             return initial["loss"], initial["gradient"]
         if evaluation_count >= evaluations:
@@ -171,6 +185,7 @@ def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
                 history.append([evaluation_count, loss])
             return loss, gradient
         row = fit_geometry(target, parameters, beta, cap)
+        inner_calls += row["coefficient_solver_calls"]
         if not row["inner_valid"]:
             invalid += 1
             # Stop on an uncertified inner solution. Preserve the incumbent
@@ -184,10 +199,14 @@ def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
     termination, message = "budget", "hard objective evaluation budget exhausted"
     if best is not None:
         try:
-            result = minimize(objective, params, jac=True, bounds=limits,
-                              method="SLSQP" if joint else "L-BFGS-B",
-                              options={"maxiter": evaluations, "ftol": 1e-13} |
-                              ({} if joint else {"gtol": 1e-8, "maxls": 30}))
+            if gradient_free:
+                result = minimize(lambda x: objective(x)[0], params, bounds=limits, method="Powell",
+                                  options={"maxiter": evaluations, "ftol": 1e-13, "xtol": 1e-8})
+            else:
+                result = minimize(objective, params, jac=True, bounds=limits,
+                                  method="SLSQP" if joint else "L-BFGS-B",
+                                  options={"maxiter": evaluations, "ftol": 1e-13} |
+                                  ({} if joint else {"gtol": 1e-8, "maxls": 30}))
             termination = "converged" if result.success else "optimizer_stopped"
             message = str(result.message)
         except EvaluationBudget:
@@ -207,11 +226,16 @@ def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
             joint_projected = projected_norm(joint_parameters, joint_gradient, limits)
         else:
             joint_projected = None
-        best = fit_geometry(target, best["geometry"], beta, cap)
+        raw = fit_geometry(target, best["geometry"], beta, cap, coefficients=best["coefficients"])
+        polished = fit_geometry(target, best["geometry"], beta, cap)
+        inner_calls += polished["coefficient_solver_calls"]
+        invalid += int(not polished["inner_valid"])
+        best = min((r for r in (initial, raw, polished) if r["feasible"]), key=lambda r: r["loss"])
     else:
         joint_projected = None
     return dict(best=best, initial=initial, evaluations=evaluation_count, evaluation_budget=evaluations,
                 termination=termination, message=message, invalid_inner_evaluations=invalid,
+                coefficient_solver_calls=inner_calls,
                 seconds=perf_counter() - start_time, improvements=history,
                 joint_raw_loss=joint_loss, joint_projected_gradient=joint_projected)
 
@@ -269,4 +293,5 @@ def assess(target, beta, fit, cap=CAP):
         if fit["singular_values"][-1] > 0 else None,
         inner_solver=fit["inner_solver"], inner_status=fit["inner_status"],
         inner_kkt=fit["inner_kkt"], inner_valid=fit["inner_valid"], svd_training_mse=fit["svd_loss"],
+        feasible=fit["feasible"],
     )

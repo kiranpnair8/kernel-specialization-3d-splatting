@@ -214,7 +214,7 @@ def stage6a_inputs(path):
     return data
 
 
-def write(output, tables, summary):
+def write(output, tables, summary, stem="stage6b_summary"):
     for name, rows in tables.items():
         if not rows:
             continue
@@ -224,7 +224,7 @@ def write(output, tables, summary):
             writer.writeheader()
             writer.writerows({k: json.dumps(v, allow_nan=False) if isinstance(v, (dict, list)) else v
                               for k, v in row.items()} for row in rows)
-    (output/"stage6b_summary.json").write_text(
+    (output/f"{stem}.json").write_text(
         json.dumps(dict(summary=summary, **tables), allow_nan=False, indent=2), encoding="utf-8")
     bullets = [f"- {key}: {value}" for key, value in summary.items()]
     (output/"timing_and_convergence.md").write_text(

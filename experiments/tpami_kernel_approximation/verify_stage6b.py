@@ -53,12 +53,15 @@ def dense_search(target, beta):
     centers = np.linspace(-1, 1, 61)
     log_widths = np.linspace(np.log(MIN_WIDTH), 0, 33)
     visited = {}
+    coefficient_solver_calls = 0
 
     def sample(c, w):
+        nonlocal coefficient_solver_calls
         for center, width in product(c, w):
             key = (float(center), float(width))
             if key not in visited:
                 fit = fit_geometry(target, np.asarray(key), beta)
+                coefficient_solver_calls += fit["coefficient_solver_calls"]
                 if not fit["inner_valid"]:
                     raise RuntimeError(f"Invalid N=1 inner fit at {key}")
                 visited[key] = fit["loss"]
@@ -79,7 +82,9 @@ def dense_search(target, beta):
                np.linspace(max(log_widths[0], w-dw), min(0, w+dw), 13))
     center, log_width = min(visited, key=visited.get)
     fit = fit_geometry(target, np.array([center, log_width]), beta)
-    return visited[best_coarse], len(visited), assess(target, beta, fit)
+    assessment = assess(target, beta, fit)
+    assessment["search_coefficient_solver_calls"] = coefficient_solver_calls + fit["coefficient_solver_calls"]
+    return visited[best_coarse], len(visited), assessment
 
 
 def run(targets, progress=print):

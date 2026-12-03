@@ -1,5 +1,7 @@
 # Stage 6B.1 — Fitting quadrature failure
 
+The optimization follow-up is documented in [Stage 6B.2](stage6b2_optimization.md).
+
 The original HPC run remains the historical failed run. This audit replays its four reported failures from immutable parameters and evaluates the corrected implementation in a new directory.
 
 ## Source audit
