@@ -1,5 +1,7 @@
 # Stage 6B.2b — Targeted optimization reliability
 
+The [final numerical closure](stage6b2b_numerical_closure.md) replays the saved flagged N=16 candidate and validates the registry separately.
+
 The supplied HPC recovery passed numerical validation, monotonicity and same-cap feasibility on all 96 settings. It confirmed grid under-resolution in six saved candidates and changed two selections. The recovered N=8 beta-1 MSEs are 0.000114040524459 on the thin interval and 0.000171223973139 on the wide interval. The original failed pilot and the passing recovery remain separate read-only inputs. The program verifies that the recovery SHA-256 identifies the original pilot and checks that every selected input is feasible and numerically validated. For a complete targeted run the two artifacts must cover all 96 settings.
 
 ## Search and reporting policy
