@@ -1,5 +1,7 @@
 # Stage 6B — Learned 1D dictionaries
 
+The fitting rule described here is historical. See the [Stage 6B.1 quadrature audit and corrected reproduction commands](stage6b1_quadrature.md) before using the pilot results.
+
 ## Protocol
 
 Use the same Stage 6A development fields on [−1, 1]. The fitted signal is an intercept plus N full-support unit-peak atoms. Each atom has one signed weight, one center, and one log half-width. This gives 3N+1 parameters across all three betas. Centers are constrained to [−1, 1], widths to [1/64, 1], and all linear coefficients to [−2, 2] for primary fits. The same four geometry starts are paired across beta. Include every admissible Stage 6A lattice and fill the remaining slots with shared random starts (seed 607, indexed by N). Centers of the random starts are sorted initially, and assignments may move freely while fitting. All optimization and quadrature use float64.

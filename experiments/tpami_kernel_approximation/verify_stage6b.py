@@ -16,6 +16,7 @@ def derivative_checks(targets):
         ("polynomial/quadratic", pack([-.39, .31], [.23, .45])),
         ("step/sharp", pack([-.31, -.30], [.8, .8])),
         ("texture/cycles_8", pack([-.22, .36], [MIN_WIDTH*1.1, .081])),
+        ("texture/cycles_16", pack([.125, .43], [MIN_WIDTH*1.01, MIN_WIDTH*1.05])),
     )
     step = 2e-6
     rows = []

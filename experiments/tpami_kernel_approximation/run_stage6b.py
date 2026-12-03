@@ -75,7 +75,7 @@ def run_case(target, count, beta, bank, evaluations, cap, protocol):
     return records, best, fixed
 
 
-def experiments(mode, targets, stage6a):
+def experiments(mode, targets, stage6a, numerical_only=False):
     cases = TIMING_CASES if mode == "timing" else tuple(product(NAMES, BUDGETS))
     rows, best_rows, fixed = [], [], []
     for name, count in cases:
@@ -111,9 +111,10 @@ def experiments(mode, targets, stage6a):
         print(f"{name} N={count}: {perf_counter() - case_start:.2f} s", flush=True)
     data = dict(restarts=rows, best_fits=best_rows, admissible_fixed_fits=fixed,
                 fixed_geometry_audit=[r for count in (1, 2, 4, 8, 16) for r in ld.starts(count)[1]])
-    data["learned_pairwise"] = learned_pairs(best_rows)
-    if stage6a:
-        compare_to_stage6a(data, stage6a)
+    if not numerical_only:
+        data["learned_pairwise"] = learned_pairs(best_rows)
+        if stage6a:
+            compare_to_stage6a(data, stage6a)
     return data
 
 
@@ -238,6 +239,7 @@ def summarize(mode, tables, elapsed, reference):
                    python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
                    geometry_seed=607, diagnostic_seed=608, min_half_width=ld.MIN_WIDTH, max_half_width=ld.MAX_WIDTH,
                    coefficient_cap=ld.CAP, primary_eval_budget=EVALUATIONS,
+                   fitting_gauss_order=ld.FITTING_ORDER, fitting_max_panel=ld.FITTING_MAX_PANEL,
                    projected_gradient_tol=ld.OUTER_TOL, grid_mse_tol=ld.GRID_TOL, practical_margin=MARGIN)
     if mode == "verify":
         gradients, dense, joints = (tables[k] for k in (
@@ -286,16 +288,19 @@ def main():
     parser.add_argument("--mode", required=True, choices=("verify", "timing", "pilot"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--stage6a", type=Path, help="Existing Stage 6A summary JSON")
+    parser.add_argument("--numerical-only", action="store_true",
+                        help="Run fits and diagnostics without calculating rankings or reversals")
     args = parser.parse_args()
-    if args.mode == "pilot" and args.stage6a is None:
+    if args.mode == "pilot" and args.stage6a is None and not args.numerical_only:
         parser.error("--mode pilot requires --stage6a")
     stage6a = stage6a_inputs(args.stage6a) if args.stage6a else None
     args.output.mkdir(parents=True, exist_ok=False)
     targets = {t.name: t for t in development_targets()}
     start = perf_counter()
     tables = verify(targets, progress=lambda m: print(m, flush=True)) if args.mode == "verify" else (
-        experiments(args.mode, targets, stage6a))
+        experiments(args.mode, targets, stage6a, args.numerical_only))
     summary = summarize(args.mode, tables, perf_counter()-start, args.stage6a)
+    summary["numerical_only"] = args.numerical_only
     write(args.output, tables, summary)
     print(json.dumps(summary, indent=2), flush=True)
     return 0 if summary["passed_numerical_checks"] else 1

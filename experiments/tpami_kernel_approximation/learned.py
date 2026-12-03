@@ -16,6 +16,9 @@ KKT_TOL = 1e-9
 OUTER_TOL = 1e-5
 INACTIVE_TOL = 1e-6
 LATTICE_RATIOS = (0.5, 1.0, 2.0)
+FITTING_ORDER = 20
+FITTING_MAX_PANEL = 2 * MIN_WIDTH
+FITTING_GRID = np.linspace(-1, 1, int(np.ceil(2 / FITTING_MAX_PANEL)) + 1)
 
 
 def pack(centers, widths):
@@ -55,6 +58,14 @@ def breaks(target, points, shoulders=True):
         edges = (centers[:, None] + widths[:, None] * np.array([-12, -4, -1, 1, 4, 12])).ravel()
         split = np.r_[split, edges[(edges > -1) & (edges < 1)]]
     return split_points(split)
+
+
+def fitting_quadrature(target, points):
+    """Resolve the target across the whole domain, splitting atom cusps too."""
+    # The preset's shortest squared-residual target period is 1/16.
+    # The common 1/32 panels also resolve widths down to 1/64. Include
+    # center splits for every beta so matching geometry uses matching nodes.
+    return gauss(np.r_[FITTING_GRID, breaks(target, points, shoulders=False)], FITTING_ORDER)
 
 
 def basis(x, points, beta, derivative=False):
@@ -100,8 +111,8 @@ def inner(matrix, values, cap):
     return result.x, uncapped, int(rank), singular, algorithm, int(result.status), False
 
 
-def fit_geometry(target, points, beta, cap=CAP, order=32):
-    x, weights = gauss(breaks(target, points), order)
+def fit_geometry(target, points, beta, cap=CAP, *, quadrature=fitting_quadrature):
+    x, weights = quadrature(target, points)
     weights /= 2
     matrix, dc, dh = basis(x, points, beta, derivative=True)
     values = target.evaluate(x)
@@ -147,7 +158,7 @@ def optimize(target, beta, start, evaluations, cap=CAP, joint=False):
         if joint:
             geometry_ = parameters[:len(start)]
             coef = parameters[len(start):]
-            x, weights = gauss(breaks(target, geometry_), 32)
+            x, weights = fitting_quadrature(target, geometry_)
             weights /= 2
             mat, dc, dh = basis(x, geometry_, beta, derivative=True)
             residual = mat @ coef - target.evaluate(x)
