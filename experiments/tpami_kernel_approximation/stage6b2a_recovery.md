@@ -1,5 +1,7 @@
 # Stage 6B.2a — Targeted numerical recovery
 
+The follow-up using the validated HPC recovery is documented in [Stage 6B.2b](stage6b2b_targeted_reliability.md).
+
 ## Evidence and scope
 
 The supplied HPC report describes two failed N=8 beta-1 interval configurations. Their saved training and refined Gauss MSEs agree to about float64 precision, while the legacy independent uniform grids differ by more than 10⁻⁷. This pattern differs from Stage 6B.1, which had errors in fitting quadrature. The source HPC JSON containing the six saved parameter vectors is unavailable in the local checkout. The procedure below verifies the cause candidate by candidate on HPC. The historical verdict remains 94/96 and the original run is retained.
