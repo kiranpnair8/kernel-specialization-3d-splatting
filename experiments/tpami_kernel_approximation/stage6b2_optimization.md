@@ -1,5 +1,7 @@
 # Stage 6B.2 — Optimization reliability
 
+For recovery of the two grid-sensitive configurations from the expanded HPC pilot, see [Stage 6B.2a](stage6b2a_recovery.md).
+
 ## Audit of corrected Stage 6B.1
 
 The audit reads the corrected pilot and independent solver verification as separate inputs. The following counts are from the local Stage 6B.1 reproduction. The supplied HPC summary had 30 of 96 limited primary fits, versus 31 of 96 locally. Run the audit on HPC with its corresponding two JSON files for the per-row HPC verdicts.
